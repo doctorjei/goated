@@ -37,6 +37,7 @@
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
+#include "goat/goat_ext.cuh"
 
 #include "generator/strings.h"
 #include "generator/staging.h"
@@ -339,6 +340,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("mul_softplus_broadcast_", &mul_softplus_broadcast_, "mul_softplus_broadcast_");
     m.def("add_sigmoid_gate_proj", &add_sigmoid_gate_proj, "add_sigmoid_gate_proj");
     m.def("add", &add, "add");
+
+    m.def("goat_experts", &goat_experts, "goat_experts");
+    m.def("goat_experts_scratch", &goat_experts_scratch, "goat_experts_scratch");
+    m.def("goat_experts_supported", &goat_experts_supported, "goat_experts_supported");
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");

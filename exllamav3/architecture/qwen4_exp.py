@@ -11,6 +11,7 @@ from ..modules import (
     TransformerBlock,
     Attention,
     BlockSparseMLP,
+    GoatSparseMLP,
     Linear,
     GatedDeltaNet,
     GatedMLP,
@@ -275,7 +276,7 @@ def build_qwen4_block(
                 ),
             )
         ),
-        mlp = BlockSparseMLP(
+        mlp = (GoatSparseMLP if f"{key}.mlp.gate" in getattr(config.stc, "goat", {}) else BlockSparseMLP)(
             config = config,
             key = f"{key}.mlp",
             hidden_size = config.hidden_size,

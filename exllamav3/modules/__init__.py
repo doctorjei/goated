@@ -2,6 +2,7 @@ from .module import Module
 from .linear import Linear
 from .mlp import MLP, GatedMLP
 from .block_sparse_mlp import BlockSparseMLP
+from .goat_mlp import GoatSparseMLP
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .embedding import Embedding

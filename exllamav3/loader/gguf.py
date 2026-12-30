@@ -5,7 +5,6 @@ import struct
 import numpy as np
 import torch
 from .safetensors import SafetensorsCollection, convert_dtype
-from ..modules.quant.exl3_lib.quantize import codebook_mul1_mult
 
 """
 Goated GGUF files as a tensor collection: the tensors keep the names ExLlamaV3's modules ask for, so nothing past
@@ -109,6 +108,11 @@ class GGUFFile:
                 return list(struct.unpack(f"<{n}{'Iif'[e - 4]}", self.f.read(4 * n)))
             return [self._value(e) for _ in range(n)]
         return self._u({0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}[t])
+
+
+def _mul1():
+    from ..modules.quant.exl3_lib.quantize import codebook_mul1_mult    # the modules import this package
+    return torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int)
 
 
 def _value_heads(kv: dict, unit: int) -> np.ndarray:
@@ -254,7 +258,7 @@ class GGUFCollection(SafetensorsCollection):
                 for key, o, n, x in ((".suh", su, nc, cols), (".svh", sv, nr, rows)):
                     self._add_virtual(name + key, "F16", [len(x)],
                                       lambda o = o, n = n, x = x: torch.from_numpy(self._raw(o, 2 * n)).view(torch.half)[torch.from_numpy(x)])
-            self._add_virtual(name + ".mul1", "I32", [], lambda: torch.tensor(codebook_mul1_mult, dtype = torch.uint32).view(torch.int))
+            self._add_virtual(name + ".mul1", "I32", [], _mul1)
             return
         shape = [len(rows), len(cols)] if len(ne) > 1 else [len(cols)]
         if name.endswith("conv1d"):
@@ -297,8 +301,7 @@ class GGUFCollection(SafetensorsCollection):
             if goat_format(t) is None:
                 raise ValueError(f"{b}.ffn_{k}_exps: experts of type {t:#x} are not supported")
             slab = goat_slab_bytes(t, rows, cols)
-            for e in range(n):
-                self._add(f"{l}.mlp.experts.{e}.{k}_proj.goat", "U8", [slab], offset + e * slab)
+            self._add(f"{l}.mlp.experts.{k}_proj.goat", "U8", [n, slab], offset)
             self.goat[f"{l}.mlp.{k}"] = (t, rows, cols)
             self._add(f"{l}.mlp.experts.{k}_proj.svh", "F16", [rows], self._signs(f"{b}.ffn_{k}_exps", "sv"))
         self._add(f"{l}.mlp.experts.gate_up_proj.suh", "F16", [cols if k != "down" else rows], self._signs(f"{b}.ffn_experts", "su"))
