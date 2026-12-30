@@ -3,6 +3,7 @@ from typing_extensions import override
 import torch
 from .block_sparse_mlp import BlockSparseMLP
 from ..ext import exllamav3_ext as ext
+from ..util.pinned_arena import PinnedArena
 
 """
 Block-sparse MLP whose routed experts are stored in a Goat format (loader/gguf.py, exllamav3_ext/goat). Router and shared
@@ -25,6 +26,7 @@ class GoatSparseMLP(BlockSparseMLP):
         assert self.shared_experts is not None and self.shared_gate is not None and self.activation_fn == "silu"
         self.slabs = None
         self.signs = None
+        self.arena = None           # holds the slabs if they stay in host memory
         self.types = [config.stc.goat[f"{key}.{k}"][0] for k in ("gate", "up", "down")]
         assert self.types[0] == self.types[1], f"{key}: gate and up have different formats"
 
@@ -38,12 +40,26 @@ class GoatSparseMLP(BlockSparseMLP):
         for t in self.types:
             if not ext.goat_experts_supported(t, self.hidden_size, self.intermediate_size):
                 raise ValueError(f"{self.key}: no kernels for experts of type {t:#x}")
-        for attr, names in self._names.items():
-            setattr(self, attr, [self.config.stc.get_tensor(f"{self.key}.experts.{n}", self.device) for n in names])
+        get = self.config.stc.get_tensor
+        self.signs = [get(f"{self.key}.experts.{n}", self.device) for n in self._names["signs"]]
+        layer = int(self.key.split(".layers.")[1].split(".")[0])
+        if layer >= self.config.num_hidden_layers - self.config.infer_params.goat_host_layers:
+            names = [f"{self.key}.experts.{n}" for n in self._names["slabs"]]
+            shape = (self.num_experts, -1)
+            sizes = [self.config.stc.get_tensor_size(n) for n in names]
+            self.arena = PinnedArena(sum(sizes), f"Experts of {self.key}", mapped = True, required = True)
+            self.slabs = [t.view(shape) for t in self.arena.tensor.split(sizes)]
+            for n, t in zip(names, self.slabs):
+                t.copy_(get(n, "cpu", no_defer = True))
+        else:
+            self.slabs = [get(f"{self.key}.experts.{n}", self.device) for n in self._names["slabs"]]
 
     @override
     def unload(self):
         self.slabs = self.signs = None
+        if self.arena is not None:
+            self.arena.close()
+            self.arena = None
         super().unload()
 
     @override

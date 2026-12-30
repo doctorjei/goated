@@ -53,6 +53,9 @@ void goat_experts(
     check(out, at::kFloat, n * hidden, "out");
     TORCH_CHECK(scratch[4].size(0) >= n && scratch[0].size(0) >= n * used, "goat_experts: scratch is too small");
 
+    for (const auto& t : slabs)     // pinned host memory has the same address on the device
+        TORCH_CHECK((t.is_cuda() || t.is_pinned()) && t.is_contiguous(), "goat_experts: bad slabs");
+
     const c10::cuda::CUDAGuard guard(x.device());
     moe::I4rExpertArgs a{};
     a.gate = slabs[0].data_ptr<uint8_t>();

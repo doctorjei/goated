@@ -61,6 +61,9 @@ class InferParams:
         # slots on the fly (see moe_cpu_host.MoeCpuTuning). EXL3_MOE_PINNED_ARENA is the default
         self.moe_cpu_pinned_arena = os.environ.get("EXL3_MOE_PINNED_ARENA", "0") != "0"
         self.moe_cpu_component = "text"
+        # Goat experts (modules/goat_mlp.py): keep those of the last N layers in pinned host memory, where the GPU
+        # reads them over the bus. Set before loading the model
+        self.goat_host_layers = int(os.environ.get("EXL3_GOAT_HOST_LAYERS", 0))
         # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then MoeCpuTuning
         # (see moe_cpu_host.MoeCpuTuning)
         self.moe_cpu_threads = None
