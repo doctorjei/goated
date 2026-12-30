@@ -121,4 +121,63 @@ __device__ __forceinline__ int CountBits(unsigned __int128 s) { return CountBits
 
 #endif
 
+// The matrix instructions: acc += a * b, 16 rows of weights by 16 values by 16 tokens over a wave. How the
+// operands and the sums are spread over the lanes differs.
+using v8f = Vec<float, 8>;
+
+#if defined(USE_ROCM)
+
+/// A lane holds one row of a, whole, and one token of b.
+inline constexpr int kLaneRows = 1;
+using WeightPart = Vec<f16, 16>;
+using TokenPart = Vec<f16, 16>;
+__device__ __forceinline__ int LaneRow(int lane, int) { return lane & 15; }
+__device__ __forceinline__ TokenPart LoadTokens(const f16* first, int stride, int lane) {
+  TokenPart b;
+  __builtin_memcpy(&b, first + (lane & 15) * stride, 32);
+  return b;
+}
+/// The row and the token of sum k of a lane.
+__device__ __forceinline__ int SumOfRow(int lane, int k) { return (lane >> 4) + 2 * k; }
+__device__ __forceinline__ int SumOfToken(int lane, int) { return lane & 15; }
+// Written as assembly: through the builtin, gfx1151's 16-bit lowering rebuilt the decoded operand before
+// every instruction.
+__device__ __forceinline__ void MatrixMultiply(v8f& acc, const WeightPart& a, const TokenPart& b) {
+  using u32x8 = __attribute__((__vector_size__(32))) std::uint32_t;
+  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
+      : "+v"(acc)
+      : "v"(__builtin_bit_cast(u32x8, a)), "v"(__builtin_bit_cast(u32x8, b)));
+}
+
+#else
+
+/// Two mma.m16n8k16, eight tokens each. A lane holds values 2 c, 2 c + 1, 2 c + 8 and 2 c + 9 (c = lane % 4)
+/// of rows lane / 4 and lane / 4 + 8, and the same values of tokens lane / 4 and lane / 4 + 8.
+inline constexpr int kLaneRows = 2;
+struct WeightPart {
+  half2_t v[4];
+};
+struct TokenPart {
+  std::uint32_t v[4];
+};
+__device__ __forceinline__ int LaneRow(int lane, int k) { return (lane >> 2) + 8 * k; }
+__device__ __forceinline__ TokenPart LoadTokens(const f16* first, int stride, int lane) {
+  const f16* p = first + (lane >> 2) * stride + 2 * (lane & 3);
+  const auto at = [&](int i) { return *reinterpret_cast<const std::uint32_t*>(p + i); };
+  return {{at(0), at(8), at(8 * stride), at(8 * stride + 8)}};
+}
+__device__ __forceinline__ int SumOfRow(int lane, int k) { return (lane >> 2) + 8 * (k >> 1 & 1); }
+__device__ __forceinline__ int SumOfToken(int lane, int k) { return 2 * (lane & 3) + (k & 1) + 8 * (k >> 2); }
+__device__ __forceinline__ void MatrixMultiply(v8f& acc, const WeightPart& a, const TokenPart& b) {
+  const auto bits = [](half2_t h) { return *reinterpret_cast<const std::uint32_t*>(&h); };
+  const std::uint32_t a0 = bits(a.v[0]), a1 = bits(a.v[1]), a2 = bits(a.v[2]), a3 = bits(a.v[3]);
+#pragma unroll
+  for (int n = 0; n < 2; ++n)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(acc[4 * n]), "+f"(acc[4 * n + 1]), "+f"(acc[4 * n + 2]), "+f"(acc[4 * n + 3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b.v[2 * n]), "r"(b.v[2 * n + 1]));
+}
+
+#endif
+
 }  // namespace gufo::models::qwen4exp::rocm

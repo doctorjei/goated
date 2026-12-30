@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #include "expert_formats.cuh"
@@ -963,7 +964,6 @@ bool DecodeTiles(const I4rExpertArgs& a) {
 constexpr int kTileRows = 256;
 constexpr std::uint32_t kWideTileTokens = 4096;  // passes that take 128
 
-#if defined(USE_ROCM)
 // Prompt passes: the slots are grouped by expert on the device, and each
 // tile of an expert's slots (64 tokens, 128 from 4,096-token passes) is a
 // work item. A workgroup takes one item and 256 rows of the expert's matrix
@@ -971,8 +971,6 @@ constexpr std::uint32_t kWideTileTokens = 4096;  // passes that take 128
 // finishes them), decodes the codes to f16 in registers and multiplies on
 // the matrix cores. Down writes each slot's output; CombineKernel then
 // combines every token.
-typedef float v8f __attribute__((ext_vector_type(8)));
-
 
 // A work item of kTok tokens. Inputs are staged kStage values at a time,
 // double-buffered (half a block for 128-token items).
@@ -987,33 +985,38 @@ struct Tile {
   };
 };
 
-// acc += a * b (wave32 16x16x16, f16 in, f32 accumulate). Written as
-// assembly: through the builtin, gfx1151's 16-bit lowering rebuilt the
-// decoded operand before every instruction.
-__device__ __forceinline__ void WmmaF16(v8f& acc, const v16h& a,
-                                        const v16h& b) {
-  using u32x8 = __attribute__((__vector_size__(32))) std::uint32_t;
-  asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0"
-      : "+v"(acc)
-      : "v"(__builtin_bit_cast(u32x8, a)), "v"(__builtin_bit_cast(u32x8, b)));
-}
-
 // The two row tiles of a wave.
 template<int NB, class Format>
 struct Rows {
-  const typename Format::template Row<NB> row[2];
-  __device__ void Load(int b, typename Format::Block (&w)[2]) const {
+  const typename Format::template Row<NB> row[2 * kLaneRows];
+  __device__ void Load(int b,
+                       typename Format::Block (&w)[2 * kLaneRows]) const {
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2 * kLaneRows; ++i)
       w[i].Load(row[i], b);
   }
 };
+
+/// The lane's share of values 16 part.. of the rows of a tile, given its blocks.
+template<class Block>
+__device__ __forceinline__ WeightPart TileWeights(const Block* w, int q,
+                                                  int part) {
+#if defined(USE_ROCM)
+  return w->Weights(q, part);
+#else
+  WeightPart a;
+  w[0].Weights(q, part, a.v[0], a.v[2]);
+  w[1].Weights(q, part, a.v[1], a.v[3]);
+  return a;
+#endif
+}
 
 // One staged part of a 128-value block against the wave's two row tiles,
 // for the item's filled 16-token groups (all of them with kFull).
 template<int kTok, bool kFull, class Block>
 __device__ __forceinline__ void PromptStage(const typename Tile<kTok>::Lds& s,
-                                            int buf, const Block (&w)[2],
+                                            int buf,
+                                            const Block (&w)[2 * kLaneRows],
                                             v8f (&acc)[2][kTok / 16],
                                             int n_groups, int stage) {
   using T = Tile<kTok>;
@@ -1021,16 +1024,16 @@ __device__ __forceinline__ void PromptStage(const typename Tile<kTok>::Lds& s,
 #pragma unroll
   for (int kk = 0; kk < T::kStage / 16; ++kk) {
     const int part = T::kStages == 1 ? kk : stage * 4 + kk;
-    const v16h a0 = w[0].Weights(kk & 3, part);
-    const v16h a1 = w[1].Weights(kk & 3, part);
+    const WeightPart a0 = TileWeights(w, kk & 3, part);
+    const WeightPart a1 = TileWeights(w + kLaneRows, kk & 3, part);
 #pragma unroll
     for (int j = 0; j < T::kGroups; ++j) {
       if (!kFull && j >= n_groups)
         break;
-      v16h b;
-      __builtin_memcpy(&b, &s.b[buf][j * 16 + (lane & 15)][kk * 16], 32);
-      WmmaF16(acc[0][j], a0, b);
-      WmmaF16(acc[1][j], a1, b);
+      const TokenPart b =
+          LoadTokens(&s.b[buf][j * 16][kk * 16], T::kStage + 8, lane);
+      MatrixMultiply(acc[0][j], a0, b);
+      MatrixMultiply(acc[1][j], a1, b);
     }
   }
 }
@@ -1122,7 +1125,7 @@ __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
 #pragma unroll
     for (int j = 0; j < T::kGroups; ++j)
       acc[i][j] = v8f{};
-  typename Format::Block w[2], next[2];
+  typename Format::Block w[2 * kLaneRows], next[2 * kLaneRows];
   rows.Load(0, w);
   X x;
   fetch(0, x);
@@ -1144,7 +1147,7 @@ __device__ __forceinline__ void PromptWalk(typename Tile<kTok>::Lds& s,
       put((g + 1) & 1, x);
       if constexpr (kTok == 64) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < 2 * kLaneRows; ++i)
           w[i] = next[i];
       } else if (stage == T::kStages - 1) {
         rows.Load(g / T::kStages + 1, w);
@@ -1167,12 +1170,17 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
   const int tid = threadIdx.x, wave = tid / kWave, lane = tid & (kWave - 1);
   // Wave w: row tiles 2w, 2w + 1 of 16 rows; rows 0-127 gate, 128-255 up.
   const auto expert_row = [&](int i) {
-    const int r = (2 * wave + i) * 16 + (lane & 15);
+    const int r = (2 * wave + i / kLaneRows) * 16 + LaneRow(lane, i % kLaneRows);
     return typename Format::template Row<NB>(
         r < 128 ? a.gate : a.up, r < 128 ? a.gate_table : a.up_table, a.ff,
         it.expert, tile * 128 + (r & 127));
   };
+#if defined(USE_ROCM)
   const Rows<NB, Format> rows{{expert_row(0), expert_row(1)}};
+#else
+  const Rows<NB, Format> rows{
+      {expert_row(0), expert_row(1), expert_row(2), expert_row(3)}};
+#endif
   const int st = tid / T::kPerToken, c0 = (tid % T::kPerToken) * 32;
   const __half* xr =
       st < it.n_tok
@@ -1189,7 +1197,7 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
                                : u32x4{};
       },
       [&](int buf, const std::array<u32x4, 4>& v) {
-        __builtin_memcpy(&s.b[buf][st][c0], v.data(), 64);
+        memcpy(&s.b[buf][st][c0], v.data(), 64);
       });
   // The partials pass through LDS 32 tokens at a time (element k of lane l
   // is row 2k + l / 16 of its row tile, token l % 16), then one wave per
@@ -1206,10 +1214,10 @@ __global__ __launch_bounds__(kThreads) void GateUpPromptKernel(
       for (int j = 0; j < T::kGroups; ++j) {
         if ((j >> 1) != half)
           continue;
-        const int t = (j & 1) * 16 + (lane & 15);
 #pragma unroll
         for (int k = 0; k < 8; ++k)
-          xs[t][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] = acc[i][j][k];
+          xs[(j & 1) * 16 + SumOfToken(lane, k)]
+            [(2 * wave + i) * 16 + SumOfRow(lane, k)] = acc[i][j][k];
       }
     __syncthreads();
 #pragma unroll 1
@@ -1249,9 +1257,14 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
   const auto expert_row = [&](int i) {
     return typename Format::template Row<NB>(
         a.down, a.down_table, a.hidden, it.expert,
-        tile * kTileRows + (2 * wave + i) * 16 + (lane & 15));
+        tile * kTileRows + (2 * wave + i / kLaneRows) * 16 + LaneRow(lane, i % kLaneRows));
   };
+#if defined(USE_ROCM)
   const Rows<NB, Format> rows{{expert_row(0), expert_row(1)}};
+#else
+  const Rows<NB, Format> rows{
+      {expert_row(0), expert_row(1), expert_row(2), expert_row(3)}};
+#endif
   const int st = tid / T::kPerToken, c0 = (tid % T::kPerToken) * 32;
   const std::size_t din =
       st < it.n_tok ? std::size_t(a.group_slots[it.first + st]) * NB * 128 + c0
@@ -1269,7 +1282,7 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
                                           : u32x4{};
         },
         [&](int buf, const std::array<u32x4, 4>& v) {
-          __builtin_memcpy(&s.b[buf][st][c0], v.data(), 64);
+          memcpy(&s.b[buf][st][c0], v.data(), 64);
         });
   } else {
     PromptWalk<NB, kTok, kFull, std::array<float4, 8>>(
@@ -1291,7 +1304,7 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
             h[4 * q + 2] = static_cast<f16>(v[q].z);
             h[4 * q + 3] = static_cast<f16>(v[q].w);
           }
-          __builtin_memcpy(&s.b[buf][st][c0], h, 64);
+          memcpy(&s.b[buf][st][c0], h, 64);
         });
   }
   if constexpr (!kHalf) {
@@ -1299,15 +1312,14 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
     for (int i = 0; i < 2; ++i)
 #pragma unroll
       for (int j = 0; j < T::kGroups; ++j) {
-        const int t = j * 16 + (lane & 15);
-        if (t >= it.n_tok)
-          continue;
-        float* p = a.down_part +
-                   std::size_t(a.group_slots[it.first + t]) * a.hidden +
-                   tile * kTileRows + (2 * wave + i) * 16 + (lane >> 4);
 #pragma unroll
-        for (int k = 0; k < 8; ++k)
-          p[2 * k] = acc[i][j][k];
+        for (int k = 0; k < 8; ++k) {
+          const int t = j * 16 + SumOfToken(lane, k);
+          if (t < it.n_tok)
+            a.down_part[std::size_t(a.group_slots[it.first + t]) * a.hidden +
+                        tile * kTileRows + (2 * wave + i) * 16 +
+                        SumOfRow(lane, k)] = acc[i][j][k];
+        }
       }
     return;
   } else {
@@ -1328,8 +1340,8 @@ __device__ __forceinline__ void DownPromptBody(const I4rExpertArgs& a,
             continue;
 #pragma unroll
           for (int k = 0; k < 8; ++k)
-            xs[lane & 15][(2 * wave + i) * 16 + (lane >> 4) + 2 * k] =
-                acc[i][j][k];
+            xs[SumOfToken(lane, k)]
+              [(2 * wave + i) * 16 + SumOfRow(lane, k)] = acc[i][j][k];
         }
       __syncthreads();
 #pragma unroll 1
@@ -1388,8 +1400,6 @@ __global__ __launch_bounds__(kThreads) void DownPromptKernel(I4rExpertArgs a) {
   DownPromptBody<NB, Format, kTok, kHalf, kRot, false>(a, s, it, tile);
 }
 
-#endif
-
 // One wave per (token, 128-row tile), as the decode combine. T is the slot
 // output type DownPromptKernel wrote.
 template<typename T, bool kRotated>
@@ -1441,9 +1451,6 @@ bool ExpertsSupported(std::uint32_t type, std::uint32_t hidden,
 
 // Tokens a prompt-pass item takes; 0 for the decode kernels.
 int PromptTile(const I4rExpertArgs& a) {
-#if !defined(USE_ROCM)
-  return 0;  // the matrix-core kernels are not ported yet
-#endif
   if (a.group_offsets == nullptr || !I4rPromptBatch(a.n_tokens, a.used) ||
       a.hidden % kTileRows != 0)
     return 0;
@@ -1456,7 +1463,6 @@ bool I4rRotatedSlots(std::uint32_t n_tokens, std::uint32_t used,
 }
 
 bool I4rGateUp(const I4rExpertArgs& a, cudaStream_t stream) {
-#if defined(USE_ROCM)
   if (const int tile = PromptTile(a); tile != 0) {
     const int slots = a.n_tokens * a.used, blocks = a.n_tokens * a.hidden / 128;
     const std::uint32_t items = I4rPromptItems(slots, a.n_experts);
@@ -1481,7 +1487,6 @@ bool I4rGateUp(const I4rExpertArgs& a, cudaStream_t stream) {
                : GUFO_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
                                     a.hidden, grid, a, stream, 64);
   }
-#endif
   if (DecodeTiles(a))
     return GUFO_TILE_LAUNCH(GateUpTileKernel, true, a.gate_type, a.hidden,
                             a.n_tokens * a.used * (a.ff / 128), kGateUpThreads,
@@ -1491,7 +1496,6 @@ bool I4rGateUp(const I4rExpertArgs& a, cudaStream_t stream) {
 }
 
 bool I4rDown(const I4rExpertArgs& a, cudaStream_t stream) {
-#if defined(USE_ROCM)
   if (const int tile = PromptTile(a); tile != 0) {
     const std::uint32_t items =
         I4rPromptItems(a.n_tokens * a.used, a.n_experts);
@@ -1523,7 +1527,6 @@ bool I4rDown(const I4rExpertArgs& a, cudaStream_t stream) {
           <<<(total + 7) / 8, 256, 0, stream>>>(a, total);
     return cudaGetLastError() == cudaSuccess;
   }
-#endif
   if (DecodeTiles(a))
     return GUFO_TILE_LAUNCH(
         DownTileKernel, false, a.down_type, a.ff, a.hidden / 128, kDownThreads,

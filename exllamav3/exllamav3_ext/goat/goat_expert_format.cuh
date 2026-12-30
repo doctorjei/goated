@@ -371,6 +371,48 @@ struct Goat {
                                 high ? bias[h] : bias[l]);
     }
   };
+#else
+  /// Of a row, what the lane feeds to MatrixMultiply: a word per quarter with bytes 2 c, 2 c + 1, 2 c + 8 and
+  /// 2 c + 9 of its codes.
+  struct Block {
+    std::uint32_t c[4];
+    half2_t scale[kGroups], bias[kGroups];
+    template<int NB>
+    __device__ __forceinline__ void Load(const Row<NB>& w, int b) {
+      const int at = threadIdx.x & 3;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        GoatCodes<kBits> codes;
+        codes.template Load<false>(w.codes + b * (4 * kQuarter) + q * kQuarter);
+        const u32x4 n = codes.Nibbles();
+        const std::uint32_t lo = (at & 2) != 0 ? n.y : n.x;
+        const std::uint32_t hi = (at & 2) != 0 ? n.w : n.z;
+        c[q] = __byte_perm(lo, hi, (at & 1) != 0 ? 0x7632u : 0x5410u);
+      }
+#pragma unroll
+      for (int g = 0; g < kGroups; ++g) {
+        float s, o;
+        w.Load(b, g, s, o);
+        const auto sh = static_cast<f16>(s);
+        const auto oh = static_cast<f16>(o);
+        scale[g] = half2_t{sh, sh};
+        bias[g] = half2_t{oh, oh};
+      }
+    }
+    /// Values 2 c, 2 c + 1 and 2 c + 8, 2 c + 9 of the 16 that the AMD Weights gives.
+    __device__ __forceinline__ void Weights(int q, int part, half2_t& first, half2_t& second) const {
+      const bool high = part >= 4;
+      const int l = q * 16 / kGroup, h = l + kGroups / 2;
+      const half2_t s = high ? scale[h] : scale[l], o = high ? bias[h] : bias[l];
+      const half2_t middle = AsHalf2(0x64006400u + kCenter * 0x10001u);
+      const std::uint32_t t = (high ? c[q] >> 4 : c[q]) & 0x0F0F0F0Fu;
+      const auto open = [&](std::uint32_t pair) {
+        return half2_t(__hfma2((AsHalf2(pair | 0x64006400u) - middle).v, s.v, o.v));
+      };
+      first = open((t & 0xFFu) | (t & 0xFF00u) << 8);
+      second = open((t >> 16 & 0xFFu) | (t >> 8 & 0xFF0000u));
+    }
+  };
 #endif
 };
 
