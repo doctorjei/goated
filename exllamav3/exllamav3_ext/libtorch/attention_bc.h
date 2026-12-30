@@ -133,6 +133,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
 .def("needs_configure", &BC_Attention::needs_configure)
 .def("set_qsa", &BC_Attention::set_qsa,
     py::arg("qk_proj"),
+    py::arg("qk_proj_fp16"),
     py::arg("q_norm_w"),
     py::arg("k_norm_w"),
     py::arg("norm_eps"),

@@ -303,6 +303,7 @@ class BCAttn:
         # step (both regimes), so the caller must not also run the eager plane upkeep
         self.qsa = qsa_layer is not None
         self.qsa_dsa = False
+        self.qsa_fp16 = False   # the QSA index_qk_proj is unquantized
         if self.qsa:
             from ..qsa_indexer import DSAIndexer
             idx = module.qsa_indexer
@@ -310,6 +311,7 @@ class BCAttn:
             self.qsa_layer = qsa_layer
             self.qsa_threshold = idx.sparse_threshold()
             self.qsa_dsa = isinstance(idx, DSAIndexer)
+            self.qsa_fp16 = not self.qsa_dsa and idx.index_qk_proj.quant_type == "fp16"
             qsa_pool_plane = qsa_layer.pooled.view(-1, idx.head_dim)
             if self.qsa_dsa:
                 dsa_q_in_norm_w = idx.q_input_norm.weight.data.half().contiguous()
@@ -354,7 +356,8 @@ class BCAttn:
                     if t is not None:
                         assert t.data_ptr() % 16 == 0, f"BC_Attention: {name} must be 16-byte aligned"
                 self.bc.set_qsa(
-                    qk_proj = idx.index_qk_proj.inner.bc,
+                    qk_proj = None if self.qsa_fp16 else idx.index_qk_proj.inner.bc,
+                    qk_proj_fp16 = idx.index_qk_proj.inner.bc if self.qsa_fp16 else None,
                     q_norm_w = qsa_q_norm_w,
                     k_norm_w = qsa_k_norm_w,
                     norm_eps = idx.q_layernorm.rms_norm_eps,
@@ -643,10 +646,10 @@ class BCAttn:
 
         # Padded hidden dim: zero-padded input staging and padded o_proj output. The pad columns
         # of xp are zeroed here and never written afterwards (the graph copies only the exact
-        # hidden width into it). An fp16 gate or DSAIndexer also stages the input (static operand
+        # hidden width into it). An fp16 gate, fp16 index_qk_proj or DSAIndexer also stages the input (static operand
         # for captured cublas nodes), without the padded output
         xp, yp = None, None
-        if self.hidden_padded != self.hidden_size or self.g_weight is not None or self.qsa_dsa:
+        if self.hidden_padded != self.hidden_size or self.g_weight is not None or self.qsa_dsa or self.qsa_fp16:
             xp = self._static("bca_xp", (R, self.hidden_padded), torch.half)
             xp.zero_()
         if self.hidden_padded != self.hidden_size:
@@ -1050,8 +1053,9 @@ def _qsa_module_eligible(m):
     rd = 2 * m.rope.inv_freq.numel() if (m.rope is not None and m.rope.inv_freq is not None) else 0
     return (
         m.rope is not None and
-        p is not None and p.quant_type == "exl3" and p.inner.bc is not None and
-        p.inner.bias is None and
+        p is not None and
+        (BCAttn._fp16_gate_weight(p) is not None or
+            (p.quant_type == "exl3" and p.inner.bc is not None and p.inner.bias is None)) and
         getattr(p, "out_features_unpadded", p.out_features) == p.out_features ==
             (idx.n_heads + 1) * idx.head_dim and
         idx.q_layernorm.weight is not None and idx.k_layernorm.weight is not None and
