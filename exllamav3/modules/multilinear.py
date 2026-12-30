@@ -69,6 +69,7 @@ class SlicedMultiLinear:
         self.device = device
         num_main = len(linears)
         linears = linears + (extra or [])
+        self.c_ptr_tables = {}
         self.linears = linears
         self.num_src = len(linears)
 
@@ -129,7 +130,16 @@ class SlicedMultiLinear:
             o = outputs[t]
             assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
             ptrs.append(o.data_ptr() + n0 * o.element_size())
-        return torch.tensor(ptrs, dtype = torch.long, device = self.device)
+        # torch.tensor(..., device = cuda) blocks until the device has caught up. The caching allocator hands a decode step
+        # the same few buffers every time, so tables are kept; a new one is uploaded in stream order from pinned memory
+        ptrs = tuple(ptrs)
+        table = self.c_ptr_tables.get(ptrs)
+        if table is None:
+            if len(self.c_ptr_tables) >= 64:
+                self.c_ptr_tables.clear()
+            table = torch.tensor(ptrs, dtype = torch.long).pin_memory().to(self.device, non_blocking = True)
+            self.c_ptr_tables[ptrs] = table
+        return table
 
     def q_cb(self):
         return self.mcg, self.mul1
