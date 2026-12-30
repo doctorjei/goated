@@ -12,7 +12,7 @@ the loader knows about the container. A subset of GGUF on purpose; anything outs
 
 - EXL3 tensors are the bytes of ExLlamaV3's own trellis, and Goat experts are one slab each: both are read in place,
   through the regular (deferred, threaded) loader, as are F32/F16/BF16 tensors.
-- Token embeddings keep their blocks; other Q8_0 and Q6_K tensors, and the parts of fused ones,
+- Token embeddings and a Q6_K output layer keep their blocks; other Q8_0 and Q6_K tensors, and the parts of fused ones,
   are made on demand ("virtual" tensors).
 """
 
@@ -22,6 +22,11 @@ PLAIN = {F32: ("F32", 4), F16: ("F16", 2), BF16: ("BF16", 2)}
 BLOCKS = {Q8_0: (32, 34), Q6_K: (256, 210)}
 ROW_TABLES = {Q8_0: "q8_0", Q6_K: "q6_k"}      # suffixes of token embeddings kept in their blocks
 GOAT, EXL3 = 128, 132
+
+
+def _packed_head(cols: int) -> bool:
+    from ..modules.quant import LinearGGUF
+    return LinearGGUF.supports(cols)
 
 
 def exl3_bits(t: int) -> int | None:
@@ -289,6 +294,9 @@ class GGUFCollection(SafetensorsCollection):
         if t in ROW_TABLES and not pick and name.endswith("embed_tokens"):
             # read by row (modules/embedding.py)
             self._add(f"{name}.{ROW_TABLES[t]}", "I16", [nr, row_bytes(t, nc) // 2], offset)
+            return
+        if t == Q6_K and not pick and name == "lm_head" and _packed_head(nc):
+            self._add(f"{name}.q6_k", "I16", [nr, row_bytes(t, nc) // 2], offset)
             return
         shape = [len(rows), len(cols)] if len(ne) > 1 else [len(cols)]
         if name.endswith("conv1d"):
