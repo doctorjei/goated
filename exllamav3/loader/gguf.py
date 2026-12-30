@@ -16,6 +16,7 @@ the loader knows about the container. A subset of GGUF on purpose; anything outs
 """
 
 F32, F16, Q8_0, Q6_K, BF16 = 0, 1, 8, 14, 30
+IQ4_NL = 20
 PLAIN = {F32: ("F32", 4), F16: ("F16", 2), BF16: ("BF16", 2)}
 BLOCKS = {Q8_0: (32, 34), Q6_K: (256, 210)}
 GOAT, EXL3 = 128, 132
@@ -204,9 +205,31 @@ class GGUFCollection(SafetensorsCollection):
         for i in range(g.kv["qwen4exp.block_count"]):
             self._map_layer(f"model.language_model.layers.{i}", f"blk.{i}")
 
+        self._map_ngram_table(os.path.join(os.path.dirname(path), g.kv["qwen4exp.ple.table_file"]))
+
         missed = [n for n in g.tensors if n not in self.used]
         if missed:
             raise ValueError(f"{path}: {len(missed)} tensors have no place in the model, first {missed[:4]}")
+
+    def _map_ngram_table(self, path: str):
+        t = GGUFFile(path)
+        (dim, rows), kind, offset = t.tensors["per_layer_token_embd.weight"]
+        kv, p = self.gguf.kv, "qwen4exp.ple"
+        if kind != IQ4_NL or rows < sum(kv[f"{p}.head_vocab_sizes"]):
+            raise ValueError(f"{path}: not the model's n-gram table")
+        n = dim // 32 * 18
+        if offset + rows * n > t.size:
+            raise ValueError(f"{path} is cut short")
+        self.tensor_files.append(path)
+        self.handles[path] = None
+        for i in kv[f"{p}.layers"]:
+            key = f"model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding"
+            self.file_headers.setdefault(path, {"_header_offset": 0})[f"{key}.iq4_nl"] = {
+                "dtype": "I16", "shape": [rows, n // 2], "data_offsets": [offset, offset + rows * n]}
+            self.tensor_file_map[f"{key}.iq4_nl"] = path
+            for name in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
+                values = kv[f"{p}.{name}"]
+                self._add_virtual(f"{key}.{name}", "I64", [len(values)], lambda v = values: torch.tensor(v, dtype = torch.long))
 
     def _add(self, key: str, dtype: str, shape: list, offset: int):
         n = math.prod(shape) * convert_dtype(dtype)[2]
