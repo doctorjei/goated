@@ -1,0 +1,124 @@
+#pragma once
+
+// What the Goat kernels need from the GPU they are built for. The kernels come from the Gufo engine
+// (goated-halo, RDNA 3.5) and are kept as they are there; everything that differs between AMD and NVIDIA
+// is in this file. The AMD side is the original code of each helper.
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace gufo::models::qwen4exp::rocm {
+
+#if defined(USE_ROCM)
+
+/// Global memory (address space 1). Through a generic pointer the compiler emits flat loads, which also
+/// count against lgkmcnt: the first LDS wait would then wait for every code load in flight.
+template<class T>
+using Global = const __attribute__((address_space(1))) T;
+
+using f16 = _Float16;
+template<class T, int N>
+using Vec = T __attribute__((ext_vector_type(N)));
+using half2_t = Vec<f16, 2>;
+
+__device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) { return __builtin_bit_cast(half2_t, bits); }
+
+template<class T>
+__device__ __forceinline__ T LoadUncached(Global<T>* p) { return __builtin_nontemporal_load(p); }
+
+// Fences against the optimizer: a value stays in a vector register, or in a scalar one; loads stay in order.
+#define GOAT_KEEP(v) asm volatile("" : "+v"(v))
+#define GOAT_SCALAR(v) asm("" : "+s"(v))
+#define GOAT_ORDER() asm volatile("" ::: "memory")
+
+/// acc + a.x * b.x + a.y * b.y
+__device__ __forceinline__ float Dot2(half2_t a, half2_t b, float acc) { return __builtin_amdgcn_fdot2(a, b, acc, false); }
+/// Bits shift .. shift + 31 of high:low, for a shift below 32.
+__device__ __forceinline__ std::uint32_t ShiftPair(std::uint32_t high, std::uint32_t low, std::uint32_t shift) { return __builtin_amdgcn_alignbit(high, low, shift); }
+/// A value that all lanes of a wave share.
+__device__ __forceinline__ int Uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
+/// Lane `lane`'s v, in every lane.
+__device__ __forceinline__ int ReadLane(int v, int lane) { return __builtin_amdgcn_readlane(v, lane); }
+__device__ __forceinline__ std::uint32_t Ballot(bool v) { return __builtin_amdgcn_ballot_w32(v); }
+template<class T>
+__device__ __forceinline__ T ShuffleXor(T v, int offset) { return __shfl_xor(v, offset, 32); }
+/// A partial another workgroup wrote.
+__device__ __forceinline__ float LoadShared(const float* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+/// A barrier for shared memory alone: __syncthreads would also wait for every global load in flight.
+__device__ __forceinline__ void SyncShared() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+template<class Set>
+__device__ __forceinline__ int LowestBit(Set s) { return __builtin_ctzg(s); }
+template<class Set>
+__device__ __forceinline__ int CountBits(Set s) { return __builtin_popcountg(s); }
+
+#else
+
+template<class T>
+using Global = const T;
+
+struct f16 {
+  __half h;
+  f16() = default;
+  __device__ __forceinline__ explicit f16(float v) : h(__float2half(v)) {}
+  __device__ __forceinline__ operator float() const { return __half2float(h); }
+};
+
+template<class T, int N>
+struct alignas(sizeof(T) * N % 16 == 0 ? 16 : alignof(T)) Vec {
+  T e[N];
+  __device__ __forceinline__ T& operator[](int i) { return e[i]; }
+  __device__ __forceinline__ const T& operator[](int i) const { return e[i]; }
+};
+template<class T>
+struct alignas(sizeof(T) * 4) Vec<T, 4> {
+  T x, y, z, w;
+  __device__ __forceinline__ T& operator[](int i) { return (&x)[i]; }
+  __device__ __forceinline__ const T& operator[](int i) const { return (&x)[i]; }
+};
+struct half2_t {
+  __half2 v;
+  half2_t() = default;
+  __device__ __forceinline__ half2_t(__half2 a) : v(a) {}
+  __device__ __forceinline__ half2_t(f16 x, f16 y) : v(__halves2half2(x.h, y.h)) {}
+};
+__device__ __forceinline__ half2_t operator-(half2_t a, half2_t b) { return __hsub2(a.v, b.v); }
+__device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) { return *reinterpret_cast<const __half2*>(&bits); }
+
+template<class T>
+__device__ __forceinline__ T LoadUncached(Global<T>* p) { return *p; }
+
+#define GOAT_KEEP(v) ((void) 0)
+#define GOAT_SCALAR(v) ((void) 0)
+#define GOAT_ORDER() ((void) 0)
+
+__device__ __forceinline__ float Dot2(half2_t a, half2_t b, float acc) {
+  const float2 x = __half22float2(a.v), y = __half22float2(b.v);
+  return fmaf(x.y, y.y, fmaf(x.x, y.x, acc));
+}
+__device__ __forceinline__ std::uint32_t ShiftPair(std::uint32_t high, std::uint32_t low, std::uint32_t shift) { return __funnelshift_r(low, high, shift); }
+__device__ __forceinline__ int Uniform(int v) { return v; }
+__device__ __forceinline__ int ReadLane(int v, int lane) { return __shfl_sync(0xffffffffu, v, lane); }
+__device__ __forceinline__ std::uint32_t Ballot(bool v) { return __ballot_sync(0xffffffffu, v); }
+template<class T>
+__device__ __forceinline__ T ShuffleXor(T v, int offset) { return __shfl_xor_sync(0xffffffffu, v, offset); }
+__device__ __forceinline__ float LoadShared(const float* p) { return *const_cast<const volatile float*>(p); }
+__device__ __forceinline__ void SyncShared() { __syncthreads(); }
+
+__device__ __forceinline__ int LowestBit(std::uint64_t s) { return __ffsll((long long) s) - 1; }
+__device__ __forceinline__ int CountBits(std::uint64_t s) { return __popcll(s); }
+__device__ __forceinline__ int LowestBit(unsigned __int128 s) {
+  const auto low = (std::uint64_t) s;
+  return low != 0 ? LowestBit(low) : 64 + LowestBit((std::uint64_t)(s >> 64));
+}
+__device__ __forceinline__ int CountBits(unsigned __int128 s) { return CountBits((std::uint64_t) s) + CountBits((std::uint64_t)(s >> 64)); }
+
+#endif
+
+}  // namespace gufo::models::qwen4exp::rocm
