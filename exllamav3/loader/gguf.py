@@ -12,13 +12,15 @@ the loader knows about the container. A subset of GGUF on purpose; anything outs
 
 - EXL3 tensors are the bytes of ExLlamaV3's own trellis, and Goat experts are one slab each: both are read in place,
   through the regular (deferred, threaded) loader, as are F32/F16/BF16 tensors.
-- Q8_0 and Q6_K tensors, and the parts of fused ones, are made on demand ("virtual" tensors).
+- Token embeddings keep their blocks; other Q8_0 and Q6_K tensors, and the parts of fused ones,
+  are made on demand ("virtual" tensors).
 """
 
 F32, F16, Q8_0, Q6_K, BF16 = 0, 1, 8, 14, 30
 IQ4_NL = 20
 PLAIN = {F32: ("F32", 4), F16: ("F16", 2), BF16: ("BF16", 2)}
 BLOCKS = {Q8_0: (32, 34), Q6_K: (256, 210)}
+ROW_TABLES = {Q8_0: "q8_0", Q6_K: "q6_k"}      # suffixes of token embeddings kept in their blocks
 GOAT, EXL3 = 128, 132
 
 
@@ -47,9 +49,10 @@ def row_bytes(t: int, cols: int) -> int:
     raise ValueError(f"Unsupported GGUF tensor type {t:#x}")
 
 
-def dequantize(raw: np.ndarray, t: int, cols: int) -> torch.Tensor:
+def dequantize(raw: np.ndarray | torch.Tensor, t: int, cols: int) -> torch.Tensor:
     """Rows of a Q8_0, Q6_K or plain tensor as float32"""
-    raw = torch.from_numpy(raw)
+    if not torch.is_tensor(raw):
+        raw = torch.from_numpy(raw)
     if t == F32:
         return raw.view(torch.float32).view(-1, cols)
     if t in (F16, BF16):
@@ -283,6 +286,10 @@ class GGUFCollection(SafetensorsCollection):
                                       lambda o = o, n = n, x = x: torch.from_numpy(self._raw(o, 2 * n)).view(torch.half)[torch.from_numpy(x)])
             self._add_virtual(name + ".mul1", "I32", [], _mul1)
             return
+        if t in ROW_TABLES and not pick and name.endswith("embed_tokens"):
+            # read by row (modules/embedding.py)
+            self._add(f"{name}.{ROW_TABLES[t]}", "I16", [nr, row_bytes(t, nc) // 2], offset)
+            return
         shape = [len(rows), len(cols)] if len(ne) > 1 else [len(cols)]
         if name.endswith("conv1d"):
             shape = [len(rows), 1, len(cols)]
@@ -294,7 +301,14 @@ class GGUFCollection(SafetensorsCollection):
             self._add(name + ".weight", PLAIN[t][0], shape, offset)
             return
         def values():
-            x = dequantize(self._raw(offset, nr * row_bytes(t, nc)), t, nc)
+            n = row_bytes(t, nc)
+            if not pick and not shift:
+                # in slices: the unpacked output layer takes several times its size on the way
+                x = torch.empty((nr, nc), dtype = torch.half)
+                for i in range(0, nr, 8192):
+                    x[i : i + 8192] = dequantize(self._raw(offset + i * n, min(8192, nr - i) * n), t, nc)
+                return x.reshape(shape)
+            x = dequantize(self._raw(offset, nr * n), t, nc)
             if pick:
                 x = x[torch.from_numpy(rows)][:, torch.from_numpy(cols)]
             return (x - 1 if shift else x.half()).reshape(shape)
