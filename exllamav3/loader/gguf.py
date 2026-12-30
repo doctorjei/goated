@@ -297,12 +297,14 @@ class GGUFCollection(SafetensorsCollection):
             shape = [1, len(cols)]
         # Norms whose weight the model keeps as the difference from one (constant_bias in the modules); the file has the sum
         shift = name.endswith(("hc_norm", ".q_norm", ".k_norm", "_layernorm", ".norm_conv", ".norm_key", ".norm_query"))
-        if t in PLAIN and not pick and not shift:
+        # The decode path that runs a linear attention layer in one call takes its convolution as the checkpoint has it, in bf16
+        conv = name.endswith("linear_attn.conv1d")
+        if t in PLAIN and not pick and not shift and not conv:
             self._add(name + ".weight", PLAIN[t][0], shape, offset)
             return
         def values():
             n = row_bytes(t, nc)
-            if not pick and not shift:
+            if not pick and not shift and not conv:
                 # in slices: the unpacked output layer takes several times its size on the way
                 x = torch.empty((nr, nc), dtype = torch.half)
                 for i in range(0, nr, 8192):
@@ -311,8 +313,8 @@ class GGUFCollection(SafetensorsCollection):
             x = dequantize(self._raw(offset, nr * n), t, nc)
             if pick:
                 x = x[torch.from_numpy(rows)][:, torch.from_numpy(cols)]
-            return (x - 1 if shift else x.half()).reshape(shape)
-        self._add_virtual(name + ".weight", "F32" if shift else "F16", shape, values)
+            return (x - 1 if shift else x.bfloat16() if conv else x.half()).reshape(shape)
+        self._add_virtual(name + ".weight", "F32" if shift else "BF16" if conv else "F16", shape, values)
 
     def _map_layer(self, l: str, b: str):
         g = self.gguf.tensors
