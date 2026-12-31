@@ -154,6 +154,7 @@ struct BC_Attention
     bool qsa_dsa = false;
     std::shared_ptr<BC_LinearEXL3> qsa_qk_proj;
     std::shared_ptr<BC_LinearFP16> qsa_qk_proj_fp16;   // in place of qsa_qk_proj: an unquantized projection, over the staged input
+    at::Tensor qsa_qk_t;                               // its transposed copy, made by the first call that uses it (ROCm)
     at::Tensor qsa_q_norm_w;
     at::Tensor qsa_k_norm_w;
     at::Tensor dsa_q_in_norm_w;
@@ -167,6 +168,7 @@ struct BC_Attention
     int qsa_head_dim = 0;
     int qsa_topk = 0;            // blocks selected per query (token_budget / compress_ratio)
     int qsa_cr = 0;              // compress ratio P (tokens per block)
+    float qsa_rows_scale = 0.0f; // of the scores, where qsa_attend_rows takes the sparse attention of a few tokens
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
 
@@ -373,6 +375,8 @@ struct BC_Attention
         at::Tensor pool_plane
     );
 
+    void set_qsa_rows(float scale);
+
     void set_dsa
     (
         at::Tensor q_in_norm_w,
@@ -545,6 +549,29 @@ struct BC_Attention
         const c10::optional<at::Tensor>& conv_slots,
         const c10::optional<at::Tensor>& clip_positions,
         bool use_lora = true
+    );
+
+    // run() for a caller that has released the GIL
+    void run_nogil
+    (
+        int bsz,
+        int q_len,
+        const at::Tensor& x,
+        at::Tensor& y,
+        const at::Tensor& cache_seqlens,
+        const at::Tensor& block_table,
+        int64_t position,
+        const c10::optional<at::Tensor>& positions,
+        const c10::optional<at::Tensor>& position_ids,
+        const c10::optional<at::Tensor>& inv_freq_override,
+        int regime,
+        int64_t t_total,
+        const c10::optional<at::Tensor>& xk,
+        const c10::optional<at::Tensor>& xv,
+        const c10::optional<at::Tensor>& conv_state,
+        const c10::optional<at::Tensor>& conv_slots,
+        const c10::optional<at::Tensor>& clip_positions,
+        bool use_lora
     );
 
     void run_gr

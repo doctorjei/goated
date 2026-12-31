@@ -11,6 +11,9 @@ from .layernorm import LayerNorm
 from ..constants import PAGE_SIZE
 from ..model.config import Config
 
+# Prompt passes on RDNA3: selection and attention in one launch each (qsa_select, qsa_attend)
+_qsa_prefill_enable = os.environ.get("EXL3_QSA_PREFILL", "1") != "0"
+
 """
 QSA (Qwen sparse attention) indexer: selects which tokens each query may attend to, at 4-token
 block granularity (Qwen3.8-Flash-Next full-attention layers).
@@ -712,6 +715,42 @@ class QSAIndexer(Module):
             out[:, c0 : c1, : tok.shape[2]] = \
                 torch.where(ok, tok, tok.new_full((), -1)).int()
         return out.view(bsz * seq, k_pad)
+
+    PREFILL_MIN_TOKENS = 32         # fewer go through the kernels for decode steps
+    PREFILL_GROUP = 4               # tokens that share a list of blocks
+
+    def prefill_attend(self, layer, attn, q, q_idx, block_table, cache_seqlens_cpu, gate = None):
+        """
+        sparse_attend for prompt passes over an fp16 cache on RDNA3, with the output gate (before its sigmoid) applied.
+        None if the kernels don't support the call.
+        """
+        from ..cache.quant import CacheLayer_quant
+        from ..ext import exllamav3_ext as ext
+        bsz, seq, heads, hd = q.shape
+        if (
+            not _qsa_prefill_enable or seq < self.PREFILL_MIN_TOKENS or not hasattr(ext, "qsa_prefill_supported") or
+            isinstance(layer, CacheLayer_quant) or not layer.k.is_cuda or layer.k.dtype != torch.half or q.dtype != torch.half or
+            layer.pooled.dtype != torch.half or q_idx.dtype != torch.half or (gate is not None and gate.dtype != torch.half) or
+            not ext.qsa_prefill_supported(
+                q.device.index, heads, attn.num_kv_heads, hd, self.n_heads, self.head_dim, self.block_topk, self.compress_ratio,
+                layer.k.shape[1],
+            )
+        ):
+            return None
+        k, v = layer.k.view(-1, attn.num_kv_heads, hd), layer.v.view(-1, attn.num_kv_heads, hd)
+        groups = -(-seq // self.PREFILL_GROUP)
+        lists = torch.empty((groups, self.PREFILL_GROUP * self.block_topk + 4), dtype = torch.int32, device = q.device)
+        counts = torch.empty((groups,), dtype = torch.int32, device = q.device)
+        o = torch.empty_like(q, memory_format = torch.contiguous_format)
+        table = block_table.int()
+        for b in range(bsz):
+            pos0 = int(cache_seqlens_cpu[b])
+            ext.qsa_select(q_idx[b].contiguous(), layer.pooled, table[b].contiguous(), pos0, lists, counts)
+            ext.qsa_attend(
+                q[b].contiguous(), k, v, lists, counts, pos0, attn.sm_scale,
+                None if gate is None else gate[b].contiguous(), o[b],
+            )
+        return o
 
     def sparse_attend(
         self,
