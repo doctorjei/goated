@@ -10,8 +10,7 @@
 
 /*
 
-EXL3 matrices times up to eight rows for RDNA3, one launch for all matrices that read the same rows. Ported from Gufo (license
-below), src/families/qwen/qwen4exp_engine/rocm: ht_dense.hip.cpp, trellis_tiles.hip.hpp and exl3_projection_format.hip.hpp.
+EXL3 matrices times up to eight rows for RDNA3, one launch for all matrices that read the same rows.
 
 - A block owns 128 outputs (a band) and a contiguous slice of the input, in segments of 128. A warp stages a segment for every
   row: x * suh, a 128-point Hadamard transform in registers, rounded to fp16 into LDS.
@@ -28,28 +27,6 @@ below), src/families/qwen/qwen4exp_engine/rocm: ht_dense.hip.cpp, trellis_tiles.
   verification pass come out bit for bit as they would alone.
 
 */
-
-// MIT License
-//
-// Copyright (c) 2026 gufo contributors
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
 
 namespace exl3_group
 {
