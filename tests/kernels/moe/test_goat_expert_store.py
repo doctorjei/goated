@@ -10,14 +10,13 @@ from exllamav3.ext import exllamav3_ext as ext
 
 LAYERS, EXPERTS, USED = 5, 32, 4
 SIZES = [[4096, 4096, 8192], [4096, 8192, 8192], [4096, 4096, 8192], [8192, 8192, 4096], [4096, 4096, 4096]]
-device = torch.device("cuda:0")
 
 
-def _store(tmp_path, host: int, slots: int):
+def _store(device, tmp_path, host: int, slots: int):
     gen = torch.Generator().manual_seed(1)
     data = [[torch.randint(0, 256, (EXPERTS, n), dtype = torch.uint8, generator = gen) for n in s] for s in SIZES]
     slot = max(map(sum, SIZES))
-    store = ext.GoatExpertStore(0, EXPERTS, USED, SIZES, slots * slot, torch.empty((host, slot), dtype = torch.uint8).pin_memory(), 3)
+    store = ext.GoatExpertStore(device.index, EXPERTS, USED, SIZES, slots * slot, torch.empty((host, slot), dtype = torch.uint8).pin_memory(), 3)
     assert store.num_slots == slots and store.slot_bytes == slot
     path, offset = tmp_path / "experts", 100
     offsets = []
@@ -45,8 +44,8 @@ def _check(table, layer, ids, data):
 @pytest.mark.parametrize("host", [0, 40, 130, LAYERS * EXPERTS])
 @pytest.mark.parametrize("slots", [32, 70, LAYERS * EXPERTS])
 @torch.inference_mode()
-def test_goat_expert_store(tmp_path, host, slots):
-    store, data = _store(tmp_path, host, slots)
+def test_goat_expert_store(device, tmp_path, host, slots):
+    store, data = _store(device, tmp_path, host, slots)
     rnd, gen = random.Random(2), torch.Generator().manual_seed(3)
     for k in range(60):
         n = rnd.choice([1, 1, 1, 4, 8, 16, 17, 100, 1024, 1500])
@@ -73,9 +72,9 @@ def test_goat_expert_store(tmp_path, host, slots):
 
 
 @torch.inference_mode()
-def test_goat_expert_store_keeps_used_experts(tmp_path):
+def test_goat_expert_store_keeps_used_experts(device, tmp_path):
     # Experts a decode loop keeps using survive a long prompt that routes to all of them
-    store, data = _store(tmp_path, 100, 70)
+    store, data = _store(device, tmp_path, 100, 70)
     hot = torch.arange(USED).int().view(1, USED).to(device)
     for _ in range(20):
         for layer in range(LAYERS):
