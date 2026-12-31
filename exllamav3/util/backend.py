@@ -43,8 +43,13 @@ QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 1) != "0"
 # ROCm, where the RDNA fdot2 GEMVs are faster at these shapes
 INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 
-# INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4)
-INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 1))
+# INT8 tensor-core / WMMA prefill for mul1 tensors (igemm_had.cu on CUDA sm_80+, rocm/igemm_had_rocm.cu on RDNA3/4).
+# Off on ROCm: RDNA3 multiplies FP16 as fast, and activations in FP16 keep the outputs closer to the original model's
+INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 0))
+
+# Most rows of a pass that EXL3 projections take with the kernels that decode the weights on the fly, rather than
+# reconstructing them first. RDNA3 breaks even at about 32
+AUTO_RECONSTRUCT_THRESHOLD = 32 if ROCM else 144
 
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row

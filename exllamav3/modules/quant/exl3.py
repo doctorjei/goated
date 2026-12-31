@@ -4,11 +4,10 @@ from ...model.config import Config
 from .exl3_lib.quantize import frac_k, preapply_had_l_, preapply_had_r_, had_k, had_n
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import g_tensor_cache
-from ...util.backend import INT8_PREFILL_MODE, ROCM, compute_capability, gfx_arch
+from ...util.backend import AUTO_RECONSTRUCT_THRESHOLD, INT8_PREFILL_MODE, ROCM, compute_capability, gfx_arch
 import os
 from ...util import profile_opt
 
-AUTO_RECONSTRUCT_THRESHOLD = 144
 MAX_RECONSTRUCT_SLICE_N = 32768
 INT8_RECONSTRUCT_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
 RECONSTRUCT_SLICE_GRANULARITY_N = 128
