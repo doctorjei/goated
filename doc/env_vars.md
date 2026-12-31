@@ -613,6 +613,23 @@ Fallback value for when `-mcl` is not set.
 Worker thread count, set per component via `config.infer_params.moe_cpu_threads` /
 `draft_moe_cpu_threads`. Takes precedence over `EXL3_MOE_CPU_THREADS` below when set.
 
+### `EXL3_GOAT_CACHE_MB` (default: `0`)
+
+Default for `Config.infer_params.goat_cache_mb`: MiB of VRAM per device for the experts of Goat
+models. The experts in use stay there, the others in pinned host memory or the model file, and are
+copied when a token is routed to them. `0` keeps every expert in VRAM.
+
+### `EXL3_GOAT_HOST_MB` (default: unset)
+
+Default for `Config.infer_params.goat_host_mb`: MiB of pinned host memory for the experts that
+`EXL3_GOAT_CACHE_MB` leaves out of VRAM. Unset: as much as they need, up to 3 GiB less than what is
+available. Experts that do not fit are read from the file whenever they are used.
+
+### `EXL3_GOAT_MOE_FUSED` (default: `1`)
+
+Router and experts of a Goat MoE layer run in one call where there are kernels for it (`goat_moe`,
+`goat_moe_prompt`). Set to `0` to run them one by one.
+
 ### `EXL3_MOE_CPU_THREADS` (default: physical cores minus `EXL3_MOE_HOST_CORES`; `cpu_count // 2` if that is `0`, pinning is off, or the topology is unreadable)
 
 Fallback worker thread count when the component's `-mclt`/`-dmclt` config value is not set.

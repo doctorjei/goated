@@ -9,11 +9,11 @@ import torch
 from .safetensors import SafetensorsCollection, convert_dtype
 
 """
-GGUF files as a tensor collection: the tensors keep the names ExLlamaV3's modules ask for, so nothing past
+GGUF files with Goat experts as a tensor collection: the tensors keep the names ExLlamaV3's modules ask for, so nothing past
 the loader knows about the container. A subset of GGUF on purpose; anything outside it is refused by name.
 
-- EXL3 tensors are the bytes of ExLlamaV3's own trellis: they are read in place, through the regular (deferred, threaded)
-  loader, as are F32/F16/BF16 tensors.
+- EXL3 tensors are the bytes of ExLlamaV3's own trellis, and Goat experts are one slab each: both are read in place,
+  through the regular (deferred, threaded) loader, as are F32/F16/BF16 tensors.
 - Token embeddings and a Q6_K output layer keep their blocks; other Q8_0 and Q6_K tensors, and the parts of fused ones,
   are made on demand ("virtual" tensors). The mixers' Q8_0 projections are there in both forms.
 """
@@ -23,7 +23,7 @@ IQ4_NL = 20
 PLAIN = {F32: ("F32", 4), F16: ("F16", 2), BF16: ("BF16", 2)}
 BLOCKS = {Q8_0: (32, 34), Q6_K: (256, 210)}
 ROW_TABLES = {Q8_0: "q8_0", Q6_K: "q6_k"}      # suffixes of token embeddings kept in their blocks
-EXL3 = 132
+GOAT, EXL3 = 128, 132
 
 
 def _packed_head(cols: int) -> bool:
@@ -33,6 +33,17 @@ def _packed_head(cols: int) -> bool:
 
 def exl3_bits(t: int) -> int | None:
     return t >> 12 if t & 0xff == EXL3 and t >> 8 & 0xf == 0 and 3 <= t >> 12 <= 8 else None
+
+
+def goat_format(t: int) -> tuple[int, int] | None:
+    """(bits, weights per group) of a Goat slab format"""
+    bits, group = t >> 12, t >> 8 & 0xf
+    return (bits, 1 << group) if t & 0xff == GOAT and bits in (3, 4) and 5 <= group <= 7 else None
+
+
+def goat_slab_bytes(t: int, rows: int, cols: int) -> int:
+    bits, group = goat_format(t)
+    return rows * (cols // 8 * bits + (cols // group + 1) // 2 * 3 + (cols + 255) // 256 * 4)
 
 
 def row_bytes(t: int, cols: int) -> int:
@@ -174,7 +185,7 @@ class GGUFCollection(SafetensorsCollection):
 
     @staticmethod
     def find(directory: str) -> GGUFFile | None:
-        """The model file of a directory that has a GGUF file and no safetensors weights of the model"""
+        """The model file of a directory that has a GGUF file with Goat experts and no safetensors weights of the model"""
         files = os.listdir(directory)
         if any(f.startswith("model") and f.endswith(".safetensors") for f in files):
             return None
@@ -191,6 +202,7 @@ class GGUFCollection(SafetensorsCollection):
         if arch != "qwen4exp":
             raise ValueError(f"{path}: architecture {arch} is not supported")
         self.virtual = {}
+        self.goat = {}              # expert tensor prefix -> type
         self._add_file(g)
         self.header = self.file_headers[path]
         self.used = set()
@@ -335,6 +347,16 @@ class GGUFCollection(SafetensorsCollection):
             def qk(parts = parts, cols = cols):
                 return torch.cat([dequantize(self._raw(o, ne[1] * row_bytes(t, cols)), t, cols) for ne, t, o in parts]).half()
             self._add_virtual(f"{l}.self_attn.indexer.index_qk_proj.weight", "F16", [rows, cols], qk)
+        for k in ("gate", "up", "down"):
+            (cols, rows, n), t, offset = self._take(f"{b}.ffn_{k}_exps.weight")
+            if goat_format(t) is None:
+                raise ValueError(f"{b}.ffn_{k}_exps: experts of type {t:#x} are not supported")
+            slab = goat_slab_bytes(t, rows, cols)
+            self._add(f"{l}.mlp.experts.{k}_proj.goat", "U8", [n, slab], offset)
+            self.goat[f"{l}.mlp.{k}"] = t
+            self._add(f"{l}.mlp.experts.{k}_proj.svh", "F16", [rows], self._signs(f"{b}.ffn_{k}_exps", "sv"))
+        self._add(f"{l}.mlp.experts.gate_up_proj.suh", "F16", [cols if k != "down" else rows], self._signs(f"{b}.ffn_experts", "su"))
+        self._add(f"{l}.mlp.experts.down_proj.suh", "F16", [cols], self._signs(f"{b}.ffn_down_exps", "su"))
 
     def get_codebook_marker(self, key: str, value: int):
         return self.virtual[key]() if key in self.virtual else super().get_codebook_marker(key, value)
