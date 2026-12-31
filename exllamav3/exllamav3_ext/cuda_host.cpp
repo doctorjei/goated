@@ -1,8 +1,19 @@
+// Changes by Jei Blanchard, (C) 2026
+
 #include "cuda_host.h"
+#include <chrono>
+#include <thread>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "util.h"
+
+#if defined(__x86_64__) || defined(_M_X64)
+    #include <immintrin.h>
+    #define HOST_PAUSE() _mm_pause()
+#else
+    #define HOST_PAUSE() std::this_thread::yield()
+#endif
 
 // The runtime records a failed call's error as the last error as well. Errors these functions report (or deliberately
 // ignore) must be consumed, or the next cudaGetLastError() elsewhere (torch's launch checks) attributes them to
@@ -119,4 +130,26 @@ at::Tensor pinned_cuda_view(const at::Tensor& t, int64_t device)
         .options(t.options().device(target))
         .target_device(target)
         .make_tensor();
+}
+
+void host_wait(const std::function<bool()>& written, int patience)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(patience);
+    while (!written())
+    {
+        for (int i = 0; i < 16; ++i) HOST_PAUSE();
+        if (std::chrono::steady_clock::now() < end) continue;
+        cudaError_t cr = cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream());
+        consume_error(cr);
+        TORCH_CHECK(cr == cudaSuccess, "cudaStreamSynchronize failed: ", cudaGetErrorString(cr));
+        TORCH_CHECK(written(), "host_wait: the stream ended without the results");
+    }
+}
+
+void host_wait_values(const at::Tensor& t, int64_t pending, int patience)
+{
+    TORCH_CHECK(t.device().is_cpu() && t.dtype() == at::kLong && t.is_contiguous(), "host_wait_values: contiguous int64 in host memory expected");
+    const volatile int64_t* v = (const volatile int64_t*) t.data_ptr();
+    const int64_t n = t.numel();
+    host_wait([=] { for (int64_t i = n - 1; i >= 0; --i) if (v[i] == pending) return false; return true; }, patience);
 }
