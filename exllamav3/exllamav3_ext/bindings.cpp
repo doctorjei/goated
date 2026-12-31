@@ -39,6 +39,8 @@
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
 #if defined(USE_ROCM)
+    #include "rocm/gr_mix_q8.cuh"
+    #include "rocm/gr_prefill.cuh"
     #include "rocm/gdn_prefill.cuh"
     #include "rocm/qsa_prefill.cuh"
     #include "rocm/quant/exl3_group_rdna.cuh"
@@ -102,6 +104,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 #endif
     m.attr("HAS_GR_MIX_TILED") = true;          // gr_mix_tiled, gr_mix_tiled_slices
     m.attr("HAS_GR_MIX_CUDA") = cuda_only;      // gr_mix_norm_apply, gr_mix_silu_post, gr_mix_gate_upx
+    m.attr("HAS_GR_MIX_Q8") = !cuda_only;       // gr_mix_q8, gr_mix_q8_supported, gr_prefill (with _supported), gr_tile, gr_untile
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
@@ -196,6 +199,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("streams"), py::arg("wstreams"), py::arg("fn"), py::arg("upt"), py::arg("w"),
           py::arg("rms_eps"), py::arg("dots"), py::arg("post"), py::arg("mixed"),
           py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
+#if defined(USE_ROCM)
+    m.def("gr_mix_q8_supported", &gr_mix_q8_supported, "gr_mix_q8_supported");
+    m.def("gr_mix_q8", &gr_mix_q8, "gr_mix_q8",
+          py::arg("streams"), py::arg("down"), py::arg("up"), py::arg("norm_w"), py::arg("inject"), py::arg("rms_eps"),
+          py::arg("post"), py::arg("mixed"), py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
+    m.def("gr_prefill_supported", &gr_prefill_supported, "gr_prefill_supported");
+    m.def("gr_tile", &gr_tile, "gr_tile", py::arg("streams"), py::arg("tiles"), py::arg("rmr"), py::arg("rms_eps"));
+    m.def("gr_untile", &gr_untile, "gr_untile",
+          py::arg("tiles"), py::arg("streams"), py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
+    m.def("gr_prefill", &gr_prefill, "gr_prefill",
+          py::arg("tiles"), py::arg("rmr"), py::arg("down"), py::arg("up"), py::arg("norm_w"), py::arg("inject"),
+          py::arg("down_gain"), py::arg("up_gain"), py::arg("rms_eps"), py::arg("post"), py::arg("mixed"),
+          py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none(), py::arg("slab") = 4096);
+#endif
     m.def("gr_mix_tiled", &gr_mix_tiled, "gr_mix_tiled",
           py::arg("streams"), py::arg("w"), py::arg("proj_i8"), py::arg("proj_sb"),
           py::arg("up_i8"), py::arg("up_sb"), py::arg("rms_eps"), py::arg("M"),

@@ -721,7 +721,9 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         self.run_section(x, params, 0, self.last_kv_end, True)
-        hc_flush(params)
+        # The residual ends here, with what is still deferred into it
+        params.pop("hc_pending", None)
+        params.pop("hc_tiles", None)
         params.pop("_gr_export_next", None)
         del params["prefill"]
         return None

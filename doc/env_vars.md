@@ -139,6 +139,17 @@ Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R
 without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
 for A/B testing.
 
+### `EXL3_GR_MIX_Q8` (ROCm RDNA3; default: `1`)
+
+Decode-sized gated residual mixes of GGUF files compute from the file's Q8_0 blocks in one launch
+(`gr_mix_q8`). Set to `0` for the fp16 kernels.
+
+### `EXL3_GR_PREFILL` (ROCm RDNA3; default: `1`)
+
+Prefill mixes of GGUF files compute from the Q8_0 blocks as well, with the streams kept in fp16
+tiles between the sites (`gr_prefill`). With `EXL3_GR_MIX_Q8` also on, the fp16 copies of the
+projections are released after loading. Set to `0` for the Triton path.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
