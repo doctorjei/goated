@@ -96,6 +96,9 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     use_moe = True
     # transformers leaves the indexer keys without defaults here
     indexer_defaults = {}
+    # Byte-level BPE numbers its tokens in the order of the merges, so the first ones are the frequent ones: these make up
+    # ~99.8% of English code and prose. A drafter may choose among them alone (DFlash2Round)
+    draft_vocab_size = 98304
 
     def __init__(
         self,
@@ -182,6 +185,8 @@ def build_qwen4_block(
     GDN (sigmoid-gated norm) or QSA full attention, MoE + shared expert or a dense MLP."""
     # Extra bits for the mixers of a MoE member, where the experts hold nearly all of the weights
     hq_bits = 2 if config.use_moe else 0
+    # What a sublayer adds to the streams. The mixers of GGUF files take it in fp16: the streams stay below 100
+    update_dtype = torch.half if getattr(config.stc, "goat", None) else torch.float
 
     def _hc(site: str):
         return GatedResidual(
@@ -226,7 +231,7 @@ def build_qwen4_block(
                     gate_activation = config.output_gate_type,
                 ),
                 qmap = "block.attn",
-                out_dtype = torch.float,
+                out_dtype = update_dtype,
                 select_hq_bits = hq_bits,
             )
             if layer_type == "linear_attention" else
@@ -258,7 +263,7 @@ def build_qwen4_block(
                     rms_norm_eps = config.rms_norm_eps,
                     constant_bias = 1.0,
                 ),
-                out_dtype = torch.float,
+                out_dtype = update_dtype,
                 interleaved_gate = True,
                 select_hq_bits = hq_bits,
                 qsa_indexer = QSAIndexer(

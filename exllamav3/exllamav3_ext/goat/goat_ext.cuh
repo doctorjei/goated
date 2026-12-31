@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include "../libtorch/mlp.h"
 
 // Routed experts in a Goat format (goat_format.hpp), weighted and summed, plus the gated shared expert.
 // slabs: gate, up, down, each [experts, slab bytes]; signs: su of gate and up, sv of gate, sv of up, su and sv of down.
@@ -19,7 +20,38 @@ void goat_experts(
     const std::vector<at::Tensor>& scratch
 );
 
-// Scratch of goat_experts for up to `tokens` tokens. The counters in it have to stay as the kernels leave them.
+// A whole expert layer for the few tokens of a decode step (goat_moe_fits): router, shared expert and routed experts.
+void goat_moe(
+    const std::vector<at::Tensor>& slabs,
+    const std::vector<at::Tensor>& signs,
+    uint32_t gate_type,
+    uint32_t down_type,
+    std::shared_ptr<BC_GatedMLP> shared_expert,
+    const at::Tensor& gates,    // [experts + 1, hidden] half: the router's rows, then the shared expert's gate
+    const at::Tensor& x,        // [tokens, hidden] half
+    at::Tensor out,             // [tokens, hidden] float
+    const std::vector<at::Tensor>& scratch,
+    bool front                  // router and shared expert in one launch where there is a kernel for it
+);
+
+bool goat_moe_fits(int64_t tokens, int64_t hidden, int64_t num_experts, int64_t experts_per_token);
+
+// The layer in a prompt pass, goat_moe_prompt_fits, for the output of its shared expert.
+void goat_moe_prompt(
+    const std::vector<at::Tensor>& slabs,
+    const std::vector<at::Tensor>& signs,
+    uint32_t gate_type,
+    uint32_t down_type,
+    int64_t experts_per_token,
+    const at::Tensor& gates,    // as for goat_moe
+    const at::Tensor& x,        // [tokens, hidden] half
+    const at::Tensor& shared,   // [tokens, hidden] half, before its gate
+    at::Tensor out              // [tokens, hidden] half
+);
+
+bool goat_moe_prompt_fits(int device, int64_t tokens, int64_t hidden, int64_t num_experts, int64_t experts_per_token);
+
+// Scratch of goat_experts and goat_moe for up to `tokens` tokens. The counters in it have to stay as the kernels leave them.
 std::vector<at::Tensor> goat_experts_scratch(
     int device, int64_t tokens, int64_t hidden, int64_t intermediate, int64_t num_experts, int64_t experts_per_token);
 

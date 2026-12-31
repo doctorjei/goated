@@ -37,6 +37,7 @@ struct I4rExpertArgs {
   unsigned* up_counters;    ///< [n_tokens * used][ff / 128], zero
   unsigned* down_counters;  ///< [n_tokens][hidden / 128], zero
   float* out;               ///< [n_tokens][hidden]
+  __half* out_half{nullptr};  ///< F16 out for prompt passes, instead of it
   std::uint32_t hidden;
   std::uint32_t ff;
   std::uint32_t used;
@@ -55,9 +56,12 @@ struct I4rExpertArgs {
   bool rotated_slots{false};
   /// F16 copy of x ([n_tokens][hidden]) for prompt passes; when set the input
   /// rotation reads it instead of x (whose F32 rows the mixer may skip when
-  /// the epilogue is deferred).
+  /// the epilogue is deferred). The tile kernels read no other.
   const __half* x_half{nullptr};
   std::size_t x_half_stride{0};  ///< halves between its rows
+  /// F16 shared_out; with x_half and it, decode batches take the tile kernels.
+  /// Prompt passes read it if set.
+  const __half* shared_half{nullptr};
   /// Streamed experts (expert_stream::Store): device [n_experts] tables of
   /// each expert's slab; null: expert e's slab is at base + e * slab bytes.
   const std::uint8_t* const* gate_table{nullptr};

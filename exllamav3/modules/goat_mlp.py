@@ -1,7 +1,9 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 from .block_sparse_mlp import BlockSparseMLP
+from .linear import has_runtime_lora, lora_epoch
 from ..ext import exllamav3_ext as ext
 from ..util.pinned_arena import PinnedArena
 
@@ -10,11 +12,19 @@ Block-sparse MLP whose routed experts are stored in a Goat format (loader/gguf.p
 expert are the ordinary modules; the experts of a layer are one tensor per projection, read as the file has them.
 """
 
-# Tokens in one launch; bounds the scratch (296 KB a token for 2048 x 512 experts, 8 per token)
-MAX_TOKENS = 2048
+# Tokens in one launch; bounds the scratch. A launch reads the weights of all experts, so few big ones are best
+MAX_TOKENS = 8192               # ext.goat_moe_prompt: 52 KB a token for 2048 x 512 experts, 8 per token
+MAX_TOKENS_FLOAT = 2048         # ext.goat_experts: 296 KB
 
 # Decode-sized calls share a small scratch of their own, so that a prompt pass's can be dropped
 DECODE_TOKENS = 32
+
+# Decode steps of up to 8 tokens run a layer in one call (ext.goat_moe); 0 runs its parts one by one
+_moe_fused_enable = os.environ.get("EXL3_GOAT_MOE_FUSED", "1") != "0"
+# Its router and shared expert in one launch, where there is a kernel for it (RDNA3)
+_moe_front_enable = os.environ.get("EXL3_GOAT_MOE_FRONT", "1") != "0"
+# Prompt passes in fp16 with a router of their own, where there is a kernel for it (ext.goat_moe_prompt, RDNA3)
+_moe_prompt_enable = os.environ.get("EXL3_GOAT_MOE_PROMPT", "1") != "0"
 
 
 class GoatSparseMLP(BlockSparseMLP):
@@ -27,6 +37,7 @@ class GoatSparseMLP(BlockSparseMLP):
         self.slabs = None
         self.signs = None
         self.arena = None           # holds the slabs if they stay in host memory
+        self.gates_t = None         # router and shared gate, one row each; made on the first call
         self.types = [config.stc.goat[f"{key}.{k}"][0] for k in ("gate", "up", "down")]
         assert self.types[0] == self.types[1], f"{key}: gate and up have different formats"
 
@@ -56,7 +67,7 @@ class GoatSparseMLP(BlockSparseMLP):
 
     @override
     def unload(self):
-        self.slabs = self.signs = None
+        self.slabs = self.signs = self.gates_t = None
         if self.arena is not None:
             self.arena.close()
             self.arena = None
@@ -84,17 +95,64 @@ class GoatSparseMLP(BlockSparseMLP):
         return _decode_scratch[key]
 
     @override
+    def _lora_refresh(self):
+        self._lora_epoch = lora_epoch.value
+        se = self.shared_experts
+        self._fused_lora = has_runtime_lora(self.routing_gate, self.shared_gate, *se.gates, *se.ups, *se.downs)
+
+    def _fused(self, x: torch.Tensor, tokens: int, params: dict) -> str | None:
+        """Which call can run the layer: "goat_moe" (router, shared expert and routed experts of a few tokens), "goat_moe_prompt"
+        (router and routed experts of many) or none"""
+        shape = (tokens, self.hidden_size, self.num_experts, self.num_experts_per_tok)
+        if _moe_fused_enable and self.shared_experts.bc is not None and ext.goat_moe_fits(*shape):
+            name = "goat_moe"
+        elif _moe_prompt_enable and ext.goat_moe_prompt_fits(self.device.index, *shape):
+            name = "goat_moe_prompt"
+        else:
+            return None
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
+        cfg = self.routing_cfg
+        plain = (
+            x.dtype == torch.half and self.router_type == "std" and cfg.logits_dtype == torch.float and cfg.per_expert_scale is None
+            and not (self._fused_lora and params.get("use_lora", True))
+            and "capture" not in params and not params.get("activate_all_experts")
+        )
+        return name if plain else None
+
+    @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         y = x.view(-1, self.hidden_size)
         n = y.shape[0]
+        fused = self._fused(x, n, params)
+        if fused is not None and self.gates_t is None:
+            gates = [self.routing_cfg.gate_tensor, self.shared_gate.inner.weight]
+            self.gates_t = torch.cat(gates, dim = 1).T.contiguous()
+        if fused == "goat_moe":
+            out = torch.empty(y.shape, dtype = torch.float, device = y.device)
+            ext.goat_moe(self.slabs, self.signs, self.types[0], self.types[2], self.shared_experts.bc,
+                         self.gates_t, y.contiguous(), out, self._scratch(n), _moe_front_enable)
+            out = out.view(x.shape)
+            return out if out_dtype is None else out.to(out_dtype)
+        if fused == "goat_moe_prompt":
+            shared = self.shared_experts.forward(x, params, torch.half)
+            y, shared = (t.half().contiguous().view(n, -1) for t in (y, shared))
+            out = torch.empty_like(y)
+            step = -(-n // -(-n // MAX_TOKENS))
+            for a in range(0, n, step):
+                s = slice(a, min(a + step, n))
+                ext.goat_moe_prompt(self.slabs, self.signs, self.types[0], self.types[2], self.num_experts_per_tok,
+                                    self.gates_t, y[s], shared[s], out[s])
+            out = out.view(x.shape)
+            return out if out_dtype is None else out.to(out_dtype)
         experts, weights = self.routing_fn(n, self.routing_cfg, y, params)
         shared = self.shared_experts.forward(x, params).float().contiguous().view(n, -1)
         gate = self.shared_gate.forward(x, params).float().contiguous().view(n)
         y, experts, weights = y.float().contiguous(), experts.int(), weights.float()
         out = torch.empty_like(y)
-        scratch = self._scratch(min(n, MAX_TOKENS))
-        for a in range(0, n, MAX_TOKENS):
-            s = slice(a, min(a + MAX_TOKENS, n))
+        scratch = self._scratch(min(n, MAX_TOKENS_FLOAT))
+        for a in range(0, n, MAX_TOKENS_FLOAT):
+            s = slice(a, min(a + MAX_TOKENS_FLOAT, n))
             ext.goat_experts(self.slabs, self.signs, self.types[0], self.types[2],
                              y[s], experts[s], weights[s], shared[s], gate[s], out[s], scratch)
         out = out.view(x.shape)

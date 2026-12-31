@@ -28,6 +28,11 @@ __device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) { return __builti
 
 template<class T>
 __device__ __forceinline__ T LoadUncached(Global<T>* p) { return __builtin_nontemporal_load(p); }
+/// 32 bits at any byte.
+__device__ __forceinline__ std::uint32_t LoadUncachedWord(Global<std::uint8_t>* p) {
+  using Word = __attribute__((aligned(1))) std::uint32_t;
+  return __builtin_nontemporal_load(reinterpret_cast<Global<Word>*>(p));
+}
 
 // Fences against the optimizer: a value stays in a vector register, or in a scalar one; loads stay in order.
 #define GOAT_KEEP(v) asm volatile("" : "+v"(v))
@@ -93,6 +98,12 @@ __device__ __forceinline__ half2_t AsHalf2(std::uint32_t bits) { return *reinter
 
 template<class T>
 __device__ __forceinline__ T LoadUncached(Global<T>* p) { return *p; }
+__device__ __forceinline__ std::uint32_t LoadUncachedWord(Global<std::uint8_t>* p) {
+  struct __attribute__((packed)) Word {
+    std::uint32_t w;
+  };
+  return reinterpret_cast<Global<Word>*>(p)->w;
+}
 
 #define GOAT_KEEP(v) ((void) 0)
 #define GOAT_SCALAR(v) ((void) 0)

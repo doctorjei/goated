@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include <array>
 #include <cuda_runtime.h>
 
 // Deterministic int8 router projection (routing_gemm.cu)
@@ -120,6 +121,49 @@ void routing_std
     const c10::optional<at::Tensor>& gate_i8,
     const c10::optional<at::Tensor>& gate_sb
 );
+
+bool few_rows_gemm_fits(int64_t m, int64_t k);
+void few_rows_gemm(const at::Tensor& x, const at::Tensor& w_t, at::Tensor y);
+
+bool routing_std_fused_fits(int64_t m, int64_t k, int64_t num_experts, int64_t K);
+void routing_std_fused
+(
+    const at::Tensor& hidden,
+    const at::Tensor& gate_t,
+    at::Tensor scores,
+    at::Tensor topk_indices,
+    at::Tensor topk_weights,
+    int num_experts
+);
+
+#if defined(USE_ROCM)
+// routing_std_fused and the shared expert of the layer, an EXL3 gated MLP without biases (trellis, suh and svh of gate, up and
+// down). x and y: float16, shape (m, k). False, with nothing launched, where there is no kernel for them
+bool moe_front
+(
+    const at::Tensor& x,
+    const std::array<at::Tensor, 3>& trellis,
+    const std::array<at::Tensor, 3>& suh,
+    const std::array<at::Tensor, 3>& svh,
+    const at::Tensor& gates,
+    at::Tensor scores,
+    at::Tensor experts,
+    at::Tensor weights,
+    int num_experts,
+    at::Tensor y
+);
+
+// Softmax routing of the many rows of a prompt pass, with the gate of a shared expert in the last row of gates
+bool routing_prompt_fits(int device, int64_t k, int64_t num_experts, int64_t used);
+void routing_prompt
+(
+    const at::Tensor& x,
+    const at::Tensor& gates,
+    at::Tensor experts,
+    at::Tensor weights,
+    at::Tensor shared_gate
+);
+#endif
 
 void routing_std_logits
 (

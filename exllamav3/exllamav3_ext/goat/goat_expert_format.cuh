@@ -200,10 +200,6 @@ struct Goat {
     Pairs pairs;
     Masters masters;
 
-    struct __attribute__((packed)) Word {  // at any byte
-      std::uint32_t w;
-    };
-
     __device__ __forceinline__ void LoadCodes(const Row<NB>& w, int b, int q) {
       GoatCodes<kBits> c;
       c.template Load<true>(w.codes + b * (4 * kQuarter) + q * kQuarter);
@@ -211,15 +207,15 @@ struct Goat {
       for (int i = 0; i < kBits; ++i)
         codes[b / kPart][b % kPart * kBits + i] = c.w[i];
     }
+    // Uncached like the codes: the last-level cache has weights read ahead.
     __device__ __forceinline__ void LoadScales(const Row<NB>& w) {
-      const auto* p = reinterpret_cast<Global<Word>*>(w.pairs);
       const auto* m = reinterpret_cast<Global<std::uint32_t>*>(w.masters);
 #pragma unroll
       for (int i = 0; i < kPairWords; ++i)
-        pairs[i] = p[i].w;
+        pairs[i] = LoadUncachedWord(w.pairs + 4 * i);
 #pragma unroll
       for (int i = 0; i < kMasterWords; ++i)
-        masters[i] = m[i];
+        masters[i] = LoadUncached(m + i);
     }
     /// The whole row, in the order that a loop over its blocks needs it.
     __device__ __forceinline__ void Load(const Row<NB>& w, int q) {

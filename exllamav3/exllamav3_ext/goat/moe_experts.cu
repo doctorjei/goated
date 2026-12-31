@@ -89,7 +89,7 @@ __device__ __forceinline__ void Fwht128Wave(float v[4]) {
   v[3] = (b - d) * kInvSqrt128;
 }
 
-__device__ __forceinline__ float At(const __half* v, int i) {
+__device__ __forceinline__ float At(const __half* v, std::size_t i) {
   return __half2float(v[i]);
 }
 
@@ -313,8 +313,15 @@ __device__ __forceinline__ void Combine(const I4rExpertArgs& a, int token,
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int i = lane + 32 * j;
-    a.out[base + i] = fmaf(gate, a.shared_out[base + i],
-                           Signed<kRotated>(sum[j], a.sv_down, tile * 128 + i));
+    const float shared = a.shared_half != nullptr ? At(a.shared_half, base + i)
+                                                  : a.shared_out[base + i];
+    const float v =
+        fmaf(gate, shared,
+             Signed<kRotated>(sum[j], a.sv_down, tile * 128 + i));
+    if (a.out_half != nullptr)
+      a.out_half[base + i] = __float2half(v);
+    else
+      a.out[base + i] = v;
   }
 }
 
@@ -401,7 +408,7 @@ using half4 = Vec<f16, 4>;
 using f32x4 = Vec<float, 4>;
 // Registers that a loop can index: the compiler puts arrays into scratch.
 using f32x8 = Vec<float, 8>;
-using f32x16 = Vec<float, 16>;
+using u32x8 = Vec<std::uint32_t, 8>;
 
 /// Uses of the values start here: the compiler must not wait for one before
 /// it has issued the loads above.
@@ -422,6 +429,10 @@ __device__ __forceinline__ half4 Halves(const __half* p, std::size_t i) {
 }
 __device__ __forceinline__ f32x4 Floats(const float* p, std::size_t i) {
   return reinterpret_cast<const f32x4*>(p)[i];
+}
+/// The two halves of a word.
+__device__ __forceinline__ float2 Unpack(std::uint32_t bits) {
+  return __half22float2(*reinterpret_cast<const __half2*>(&bits));
 }
 
 /// One stage of a Hadamard transform across a wave.
@@ -597,7 +608,7 @@ __global__ __launch_bounds__(kGateUpThreads) void GateUpTileKernel(
   const int n_mem = CountBits(walk.slots);
   // Four values of each of kBatch members, for each block.
   constexpr int kBatch = 4;
-  f32x16 x[kBlocks];
+  u32x8 x[kBlocks];
   const std::uint32_t inverse = 65535u / a.used + 1;
   auto slots = walk.slots;
   const auto load_inputs = [&] {
@@ -608,11 +619,11 @@ __global__ __launch_bounds__(kGateUpThreads) void GateUpTileKernel(
       const std::uint32_t token = TakeSlot(slots) * inverse >> 16;
 #pragma unroll
       for (int c = 0; c < kBlocks; ++c) {
-        const f32x4 v = Floats(a.x + static_cast<std::size_t>(token) * NB * 128,
-                               block(c) * 32 + lane);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          x[c][4 * i + j] = v[j];
+        const uint2 v = reinterpret_cast<const uint2*>(
+            a.x_half + static_cast<std::size_t>(token) *
+                           a.x_half_stride)[block(c) * 32 + lane];
+        x[c][2 * i] = v.x;
+        x[c][2 * i + 1] = v.y;
       }
     }
   };
@@ -649,10 +660,10 @@ __global__ __launch_bounds__(kGateUpThreads) void GateUpTileKernel(
       const int b = block(c);
 #pragma unroll 1
       for (int i = first; i < end; ++i) {
-        float v[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-          v[j] = x[c][4 * (i - first) + j] * su[c][j];
+        const float2 low = Unpack(x[c][2 * (i - first)]);
+        const float2 high = Unpack(x[c][2 * (i - first) + 1]);
+        float v[4] = {low.x * su[c].x, low.y * su[c].y, high.x * su[c].z,
+                      high.y * su[c].w};
         Loaded(v);
         // The sum of 32 values of the transform is 32 / sqrt(128) times one of
         // the 4-point transform of its inputs 0, 32, 64 and 96.
@@ -771,8 +782,8 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
     weights[e] =
         a.weights[token * a.used + min(e, static_cast<int>(a.used) - 1)];
   float gate = a.shared_gate[std::size_t(token) * a.shared_gate_stride];
-  f32x4 shared =
-      Floats(a.shared_out + std::size_t(token) * a.hidden, tile * 32 + lane);
+  half4 shared =
+      Halves(a.shared_half + std::size_t(token) * a.hidden, tile * 32 + lane);
   half4 sv = Halves(a.sv_down, tile * 32 + lane);
 
   // A wave stages the blocks wave, wave + kWaves, .. of a group's slots.
@@ -855,7 +866,7 @@ __global__ __launch_bounds__(kDownThreads) void DownTileKernel(
     // Past the last expert, whatever: a load that may not be made would have
     // others wait.
     if (!walk.Next(ids))
-      return Row(a.shared_out);
+      return Row(a.shared_half);
     const std::uint64_t slab =
         std::uint64_t{static_cast<std::uint32_t>(slab_high.At(walk.slot))}
             << 32 |
@@ -958,7 +969,8 @@ bool DecodeTiles(const I4rExpertArgs& a) {
                          [&]<int NB, class F>() {
                            fits = F::kRotated && a.used <= kMaxDecodeUsed<NB>;
                          });
-  return fits && a.n_tokens <= kMaxDecodeTokens;
+  return fits && a.n_tokens <= kMaxDecodeTokens && a.x_half != nullptr &&
+         a.shared_half != nullptr;
 }
 
 constexpr int kTileRows = 256;
