@@ -1,7 +1,11 @@
+# Changes by Jei Blanchard, (C) 2026
+
 from __future__ import annotations
 import torch
 import numpy as np
 import os, re, threading
+from array import array
+from collections import OrderedDict
 from tokenizers import Tokenizer as HFTokenizer, models
 from ..util import synchronized
 from ..util.file import maybe_read_json
@@ -45,6 +49,8 @@ _CHUNK_MAX = 128
 # all whitespace on one side is not taken (see `_verified_cuts`). A backend with no pre-tokenizer, or a
 # Unigram one (its Viterbi spans the whole pre-token), keeps that risk on long unbroken runs of other text
 _CHUNK_WINDOW = 256
+# Chunks whose ids are kept: prompts often share most of their text with an earlier one, and the ids of a chunk are its own
+_CHUNK_CACHE_SIZE = 512
 
 
 def _cut_positions(text: str, target: int = _CHUNK_TARGET_CHARS, max_chunks: int = _CHUNK_MAX) -> list[list[int]]:
@@ -55,7 +61,8 @@ def _cut_positions(text: str, target: int = _CHUNK_TARGET_CHARS, max_chunks: int
     simply runs on into the next chunk; which candidate of a group to take is `Tokenizer._verified_cuts`"""
     n = len(text)
     k = min(max_chunks, max(1, n // target))
-    step, groups, start = n // k, [], 0
+    # Not n // k, which would move every cut when a prompt grows, and none of its chunks would be found again
+    step, groups, start = max(target, n // max_chunks), [], 0
     for _ in range(k - 1):
         p = text.find("\n", start + step)
         if p < 0:
@@ -424,6 +431,15 @@ class Tokenizer:
             return [text]
         return _split_at(text, self._verified_cuts(text, _cut_positions(text)))
 
+    @cached_property
+    def chunk_cache(self) -> OrderedDict[tuple[bool, str], array]:
+        """Ids of chunks by the backend's special-token mode and their text, least recently used first"""
+        return OrderedDict()
+
+    @cached_property
+    def chunk_cache_lock(self):
+        return threading.Lock()
+
     def _encode_texts(self, texts: list[str]) -> list[list[int]]:
         """Backend encode of several texts (special-token mode already set on the backend). Long
         texts are cut at pre-token boundaries and everything goes through one batch call with the
@@ -433,15 +449,27 @@ class Tokenizer:
         if sum(len(t) for t in texts) < _CHUNK_MIN_CHARS or len(texts) == 1 and len(texts[0]) < _CHUNK_MIN_CHARS:
             return [self.tokenizer.encode(t, add_special_tokens = False).ids for t in texts]
         groups = [self._chunks(t) for t in texts]
-        flat = [c for g in groups for c in g]
-        with _parallel_backend():
-            encs = self.tokenizer.encode_batch_fast(flat, add_special_tokens = False)
-        out, i = [], 0
+        plain = self.tokenizer.encode_special_tokens       # whether special tokens are taken as text
+        known = {}
+        with self.chunk_cache_lock:
+            for c in {c for g in groups for c in g}:
+                if (plain, c) in self.chunk_cache:
+                    self.chunk_cache.move_to_end((plain, c))
+                    known[c] = self.chunk_cache[plain, c]
+        new = list(dict.fromkeys(c for g in groups for c in g if c not in known))
+        if new:
+            with _parallel_backend():
+                encs = self.tokenizer.encode_batch_fast(new, add_special_tokens = False)
+            known.update((c, array("I", e.ids)) for c, e in zip(new, encs))
+            with self.chunk_cache_lock:
+                self.chunk_cache.update(((plain, c), known[c]) for c in new if len(c) >= _CHUNK_TARGET_CHARS)
+                while len(self.chunk_cache) > _CHUNK_CACHE_SIZE:
+                    self.chunk_cache.popitem(last = False)
+        out = []
         for g in groups:
             ids = []
-            for _ in g:
-                ids += encs[i].ids
-                i += 1
+            for c in g:
+                ids.extend(known[c])
             out.append(ids)
         return out
 

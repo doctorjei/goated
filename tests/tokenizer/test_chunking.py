@@ -211,6 +211,20 @@ def test_long_encode_preserves_special_token_mode(tokenizer, special, whitespace
     assert tokenizer.tokenizer.encode_special_tokens == (not special)
 
 
+@pytest.mark.parametrize("special", [False, True])
+def test_growing_text_reuses_chunks(tokenizer, special):
+    """A longer text takes the ids of the chunks it shares with an earlier one from the cache, and they are its own"""
+    lines = "".join(f"text {i} {SPECIAL} text\n" for i in range(3 * _CHUNK_MIN_CHARS // 20))
+    tokenizer.encode(lines, encode_special_tokens = special)
+    before = dict(tokenizer.chunk_cache)
+    longer = lines + "text " * 500
+    ids = tokenizer.encode(longer, encode_special_tokens = special)[0].tolist()
+    tokenizer.tokenizer.encode_special_tokens = not special
+    assert ids == tokenizer.tokenizer.encode(longer, add_special_tokens = False).ids
+    if len(tokenizer._chunks(longer)) > 3:
+        assert sum((not special, c) in before for c in tokenizer._chunks(longer)) >= len(tokenizer._chunks(longer)) - 2
+
+
 # The run " \n \n" of this text starts at 8, its newlines end at 10, and it ends at 12, where the
 # second "text" begins
 CUT_TEXT = "aaa text" + " \n \n" + "text ccc"
