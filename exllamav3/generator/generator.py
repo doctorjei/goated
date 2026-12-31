@@ -19,6 +19,7 @@ from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
 from ..model.moe_cpu_host import set_moe_cpu_hot
 from ..modules.block_sparse_mlp_cpu import promote_tick
+from ..modules.linear import Linear
 from .job import Job
 from .pagetable import prev_ids
 from .filter import Filter
@@ -39,6 +40,11 @@ _NO_BATCH_READBACK = False
 # Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
 _DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
 
+# Compiled drafting rounds launched ahead (Generator._draft_next), and greedy tokens of all positions in one launch
+# (Generator._launch_greedy)
+_DRAFT_ROUND = os.environ.get("EXL3_DRAFT_ROUND", "1") != "0"
+_GREEDY_ROWS = os.environ.get("EXL3_GREEDY_ROWS", "1") != "0"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -46,6 +52,10 @@ class Generator:
     sparse_head = None
     _sparse_flag = False
     _decode_hot = False
+
+    # Draft launched ahead of the host's bookkeeping (_draft_next), and the scratch of _launch_greedy
+    _draft_ahead = None
+    _greedy_workspace = None
 
     def __init__(
         self,
@@ -245,7 +255,9 @@ class Generator:
             Leave a checkpoint at the last page boundary of every job's output, so that a follow-up prompt
             extending it replays less than a page instead of up to a checkpoint interval. States that can't
             roll back in place keep one copy per active job, updated at every page and outside
-            recurrent_cache_size until the job ends. Ignored if model doesn't use recurrent states
+            recurrent_cache_size until the job ends. They also leave checkpoints within a page: at the end of
+            the output, and where a prompt parts from at least two earlier ones (as after a system prompt).
+            Ignored if model doesn't use recurrent states
 
         :param pipelined_prefill:
             With the model split across devices, let them work on different prefill chunks at once, each device
@@ -1467,10 +1479,64 @@ class Generator:
         return self.draft_ids_pinned[:, :window]
 
 
+    def _compiled_round(self, jobs: list):
+        """The drafter's round as compiled calls (see DFlash2Round), when it has one and a single sequence is decoding"""
+        make = getattr(self.draft_model, "compiled_round", None)
+        if not _DRAFT_ROUND or make is None or not self.draft_recurrent or self._sparse_flag:
+            return None
+        if len(jobs) != 1 or len(jobs[0].sequences) != 1 or jobs[0].recurrent_state is None:
+            return None
+        return make(jobs[0].recurrent_state.draft, self.tokenizer)
+
+
+    @staticmethod
+    def _recent_ids(seq, n: int) -> list[int]:
+        end = len(seq.sequence_ids)
+        return seq.sequence_ids.torch_slice(max(0, end - n), end).view(-1).tolist()
+
+
+    def _draft_next(self, jobs: list, position: int, states: list, draft_tokens: torch.Tensor | None, tokens: list[int]):
+        """
+        A verification pass over the token at position and the drafts after it gave these tokens: hand the drafter its context rows
+        and launch the next draft right away, so that the device drafts while the host works through the results. The rows are
+        those of every draft that matches; should the job take fewer (a stop, a checkpoint), or go on from elsewhere, the draft is
+        dropped. Returns what was launched, or None where update_kv_from_target has to do its part
+        """
+        self._draft_ahead = None
+        rnd = self._compiled_round(jobs)
+        if rnd is None:
+            return None
+        n = 1
+        if draft_tokens is not None:
+            for t in draft_tokens[0].tolist():
+                if tokens[n - 1] != t: break
+                n += 1
+        self._draft_ahead = rnd.advance(
+            jobs[0].recurrent_state.draft, position, states, tokens[:n], self._recent_ids(jobs[0].sequences[0], rnd.HEAD_WINDOW)
+        )
+        return self._draft_ahead
+
+
     # TODO: Refactor, share code with other draft fns
     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
+        ahead, self._draft_ahead = self._draft_ahead, None
+
+        # One sequence, compiled: the draft launched after the last verification pass, or a new one
+        jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        rnd = self._compiled_round(jobs)
+        if rnd is not None:
+            seq, state = jobs[0].sequences[0], jobs[0].recurrent_state.draft
+            if jobs[0].time_first_token is None:
+                cuda_sync_active()
+                jobs[0].time_first_token = time.time()
+            recent = self._recent_ids(seq, rnd.HEAD_WINDOW)
+            if ahead is None or not ahead.holds(state, seq.kv_position, recent[-1]):
+                ahead = rnd.launch(state, seq.kv_position, recent)
+            if ahead is not None:
+                ids, conf = ahead.collect()
+                return self._cut_draft(ids[:, 1:], conf, window)
 
         # Get shape of active batch
         batch_size = 0
@@ -1549,6 +1615,13 @@ class Generator:
         # Crop out the first token after sampling to keep batch contiguous for lm_head
         new_ids = new_ids[:, 1:]
 
+        return self._cut_draft(new_ids, params.get("draft_conf"), window)
+
+
+    def _cut_draft(self, new_ids: torch.Tensor, draft_conf: torch.Tensor | None, window: int) -> torch.Tensor | None:
+        """The drafts of a block (batch, block - 1) to verify, staged in pinned memory. None: verify none"""
+        batch_size = new_ids.shape[0]
+
         # Confidence-calibrated truncation: every verified position costs the target a row (on a MoE
         # target, the experts that row alone routes to), and it only pays off if everything before it
         # is accepted. Cut the batch window where the running product of estimated conditional
@@ -1556,7 +1629,6 @@ class Generator:
         # wanting less just reject earlier). The full block and its scores are kept so iterate_gen
         # can label the verified positions afterwards (including position 0 via the bonus token when
         # w_used == 0)
-        draft_conf = params.get("draft_conf")
         if self.draft_calibrator is not None and draft_conf is not None:
             conf = draft_conf[:batch_size, 1:].float().cpu()
             ids_full = new_ids[:batch_size, :].cpu()
@@ -1907,10 +1979,70 @@ class Generator:
         params["dev_cache"] = dev_cache
 
 
-    def _sync_verify_pass(self, device):
-        """Wait for the queued pass's sampled tokens. Ahead of the wait, while the GPU still runs the pass: the CPU MoE
-        workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
-        transfers queue on the promotion stream, so only the compute stream is waited on)"""
+    @staticmethod
+    def _greedy_only(job) -> bool:
+        """The job takes the largest logit of every position and nothing else of them"""
+        return (
+            job.sampler.plain_greedy and job.new_tokens >= 1 and job.forced_ids is None and job.device_logit_mask is None
+            and not job.return_logits and not job.return_probs and job.return_top_tokens <= 0
+        )
+
+
+    def _screening_head(self, jobs: list):
+        """The output layer, when the next pass needs no more of it than the largest logit of every position and it can find
+        those without computing all the others (LinearGGUF.screen)"""
+        if not _GREEDY_ROWS or _NO_BATCH_READBACK or self.solospec_draft or self.model.loaded_tp or len(jobs) != 1:
+            return None
+        job, lm = jobs[0], self.model.modules[self.model.logit_layer_idx]
+        if (
+            len(job.sequences) != 1 or not self._greedy_only(job) or job.filters or job.checkpoint is not None
+            or job.new_tokens < job.min_new_tokens or job.sampler.reqs_past_ids
+            or not isinstance(lm, Linear) or "forward" in lm.__dict__ or not lm.screens()
+        ):
+            return None
+        return lm
+
+
+    def _launch_greedy(self, job, logits: torch.Tensor, pinned: torch.Tensor, head = None) -> bool:
+        """Launch the choice of a token for every position of a pass at once, for a job whose sampler takes the largest logit
+        and nothing else. logits (1, W, vocab), pinned (1, W): the device writes the tokens there itself, over -1. With head
+        (_screening_head) logits are its inputs instead; -2 then stands for positions it could not decide. False when
+        receive_logits has to sample"""
+        if head is not None:
+            pinned.fill_(-1)
+            limit = self.tokenizer.actual_vocab_size
+            head.inner.launch_largest(logits, ext.pinned_cuda_view(pinned, logits.device.index).view(-1, 1), limit, -2)
+            return True
+        if (
+            not self._greedy_only(job)
+            or not logits.is_cuda or not logits.is_contiguous() or logits.dtype not in (torch.half, torch.float)
+        ):
+            return False
+        W, dim = logits.shape[1:]
+        need = W * ext.FUSED_SAMPLER_MAX_BLOCKS * 3
+        ws = self._greedy_workspace
+        if ws is None or ws.device != logits.device or ws.numel() < need:
+            self._greedy_workspace = ws = torch.empty(need, dtype = torch.float, device = logits.device)
+        pinned.fill_(-1)
+        ext.fused_sampler(
+            logits.view(W, dim), None, None, ext.pinned_cuda_view(pinned, logits.device.index), ws,
+            min(dim, self.tokenizer.actual_vocab_size), 1.0, 0.0, 0, 0, 0, 0, 1.0, 1.0, None
+        )
+        return True
+
+
+    def _settle_greedy(self, job, inputs: torch.Tensor, pinned: torch.Tensor, head):
+        """The full output layer where the screen could not decide (inputs that are not finite, too many equal logits)"""
+        if pinned.min().item() < 0:
+            self._launch_greedy(job, head.forward(inputs, {}), pinned)
+            ext.host_wait_values(pinned, -1, 200)
+
+
+    def _sync_verify_pass(self, device, tokens: torch.Tensor | None = None):
+        """Wait for the queued pass's sampled tokens (tokens: those of _launch_greedy, when they are all there is). Ahead of the
+        wait, while the GPU still runs the pass: the CPU MoE workers' hot polling moves from the main model to the MTP head,
+        and the promote-on-miss decide runs (its transfers queue on the promotion stream, so only the compute stream is
+        waited on)"""
         config = self.model.config
         # Only move hot polling away from the main text worker when a non-"text" CPU worker exists
         # (covers both whole-layer and split-expert MTP offload; when moe_cpu_hosts is absent on
@@ -1920,7 +2052,10 @@ class Generator:
         if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
-        torch.cuda.current_stream(device).synchronize()
+        if tokens is not None:
+            ext.host_wait_values(tokens, -1, 200)
+        else:
+            torch.cuda.current_stream(device).synchronize()
         if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = True)
 
@@ -2050,10 +2185,16 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        # Without the output layer where its largest logits are all that is wanted; batch_logits are its inputs then
+        head = self._screening_head(batch_jobs)
+        if head is not None:
+            params["skip_lm_head"] = True
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,
         )
+        if head is not None:
+            batch_logits = head.prepare_for_device(batch_logits, params)
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
@@ -2082,6 +2223,8 @@ class Generator:
         for job in batch_jobs:
             job.prepare_logit_mask()
             job.prepare_sampling_past_ids()
+        if head is not None and not self._greedy_only(batch_jobs[0]):
+            batch_logits, head = head.forward(batch_logits, {}), None
 
         # TODO: Batch sampling
         # Pass to jobs to sample
@@ -2091,6 +2234,7 @@ class Generator:
         requeuing_jobs = []
         accepted_lengths = []
         rewound_jobs = set()
+        ahead = None
         j = 0
 
         # Reject the trailing draft positions after the last accepted token at index i: count them, roll back the
@@ -2131,9 +2275,15 @@ class Generator:
                     (max(batch_size, 32), 1), dtype = torch.long, pin_memory = True
                 )
             launched = []
+            greedy = None
             for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a == b: continue
                 token_logits = batch_logits[a:b, :, :]
+                if batch_size == 1 and _GREEDY_ROWS and self._launch_greedy(job, token_logits, pinned[:1], head):
+                    greedy = pinned[:1]
+                    job.rng.randint(0, (1 << 32) - 1)   # as receive_logits draws
+                    launched.append((job, token_logits, (greedy, None, None, None)))
+                    continue
                 sampled = job.receive_logits(token_logits)
                 next_token = sampled[0]
                 if next_token.is_cuda and next_token.numel() == 1:
@@ -2142,7 +2292,11 @@ class Generator:
                     sampled = (pinned[k:k + 1],) + sampled[1:]
                 launched.append((job, token_logits, sampled))
             if launched:
-                self._sync_verify_pass(batch_logits.device)
+                self._sync_verify_pass(batch_logits.device, greedy)
+                if head is not None:
+                    self._settle_greedy(batch_jobs[0], batch_logits, greedy, head)
+                if self.dflash_draft and len(launched) == 1 and launched[0][2][0].numel() == 1:
+                    ahead = self._draft_next(batch_jobs, seq_kvp[0], p_export_states, None, [launched[0][2][0].item()])
                 # The sampled tokens are the next forward's inputs
                 self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
@@ -2180,6 +2334,7 @@ class Generator:
             # per-job synchronize would drain the GPU sixty times a round at large batch sizes, with the host's
             # bookkeeping for each job falling into the drained gap
             staged_jobs = {}
+            greedy = None
             pinned_w = getattr(self, "draft_sample_pinned", None)
             if pinned_w is None or pinned_w.shape[0] < batch_size or pinned_w.shape[1] < W:
                 pinned_w = torch.empty((max(batch_size, 32), max(W, 8)), dtype = torch.long, pin_memory = True)
@@ -2201,6 +2356,10 @@ class Generator:
                 if not batchable:
                     continue
                 job_logits = batch_logits[a:b, :, :]
+                if batch_size == 1 and _GREEDY_ROWS and self._launch_greedy(job, job_logits, pinned_w[:1, :W], head):
+                    greedy = pinned_w[:1, :W]
+                    staged_jobs[id(job)] = ([((greedy[:, i:i + 1], None, None, None), False) for i in range(W)], None)
+                    continue
                 rng_state = job.rng.getstate()
                 staged = []
                 for i in range(W):
@@ -2212,7 +2371,13 @@ class Generator:
                     staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
-            self._sync_verify_pass(batch_logits.device)
+            self._sync_verify_pass(batch_logits.device, greedy)
+            if head is not None:
+                self._settle_greedy(batch_jobs[0], batch_logits, greedy, head)
+            if self.dflash_draft and draft_tokens is not None and len(batch_jobs) == 1 and id(batch_jobs[0]) in staged_jobs:
+                window = staged_jobs[id(batch_jobs[0])][0]
+                if all(s[0][0].device.type == "cpu" for s in window):
+                    ahead = self._draft_next(batch_jobs, seq_kvp[0], p_export_states, draft_tokens, [s[0][0].item() for s in window])
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2262,13 +2427,13 @@ class Generator:
 
                     # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
                     # token limit produces an EOS event. Draft positions from the EOS position onward were fed
-                    # to verification but never resolved; count them as rejected so accepted + rejected equals
-                    # the number of drafted positions (no cache/state rollback needed, the pages are released).
+                    # to verification but never resolved; reject them so accepted + rejected equals the number of
+                    # drafted positions, and a recurrent state is at the end of the output for its checkpoint.
                     # The EOS stream event was already built inside receive_sample, so patch its counter too
                     if eos:
-                        num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
-                        if num_unresolved:
-                            job.rejected_draft_tokens += num_unresolved
+                        if draft_tokens is not None:
+                            rejected = reject_remainder(job, j, i, batch_states)
+                        if rejected:
                             for r_ in reversed(results):
                                 if r_.get("eos") and r_["job"] is job:
                                     if "rejected_draft_tokens" in r_:
@@ -2320,11 +2485,12 @@ class Generator:
                             job.prepare_logit_mask()
                             job.prepare_sampling_past_ids()
 
-                if staged is not None and positions_used < W:
+                if staged is not None and (positions_used < W or rng_state is None):
                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
-                    # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
-                    # continues exactly as it would have on the serial loop
-                    job.rng.setstate(rng_state)
+                    # W (or none, _launch_greedy). Rewind the job's RNG and replay only the draws that were used,
+                    # so a seeded stream continues exactly as it would have on the serial loop
+                    if rng_state is not None:
+                        job.rng.setstate(rng_state)
                     for _ in range(positions_used):
                         job.rng.randint(0, (1 << 32) - 1)
 
@@ -2429,7 +2595,11 @@ class Generator:
 
         # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
-        if self.dflash_draft:
+        if ahead is not None:
+            # The rows are in place (_draft_next); a row whose pair a checkpoint rewind replaced has no use for them
+            if id(batch_jobs[0]) not in rewound_jobs and batch_jobs[0].recurrent_state is not None:
+                ahead.settle(accepted_lengths[0])
+        elif self.dflash_draft:
             update_params = {
                 "block_table": block_index,
                 "cache_seqlens": p_cache_seqlens,

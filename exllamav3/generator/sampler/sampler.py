@@ -3,6 +3,10 @@ import torch
 from ...tokenizer import Tokenizer
 
 class Sampler:
+
+    # The sampler takes the largest logit and does nothing else, so the generator may do that for it
+    plain_greedy = False
+
     def __init__(self):
         self.reqs_past_ids = False
         self.reqs_torch_seed = False

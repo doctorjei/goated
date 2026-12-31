@@ -1189,6 +1189,10 @@ class CustomSampler(Sampler):
                         self.steps.append(prep_step())
                 self.steps.append(step)
 
+        self.plain_greedy = (
+            self.fused_only and self.steps[0].mode == SS_Fused.MODE_GREEDY and type(self).forward is CustomSampler.forward
+        )
+
 
     @override
     @torch.inference_mode
