@@ -19,6 +19,11 @@ ext.ple_forward_streams(streams, emb, key_w, value_w, norm_key_w, norm_query_w, 
     state_len = conv_stream.size(2) - seq must equal (ksize - 1) * dilation (the conv then yields exactly seq
     columns) and conv_state, when given, must be (bsz, H * D, state_len). Inputs and outputs must be contiguous.
 
+ext.ple_forward_streams_prefill(streams, emb, key_w, value_w, norms, conv_w, conv_state, keep, eps, bias, gate_scale,
+                                dilation, tail)
+    The same for one sequence, with the update (times keep per token) added into the streams (seq, H, D) in place.
+    tail (H * D, n) takes the last n columns of conv_stream.
+
 References: float64 torch transcriptions of the formulas above (not the module's ext-based reference path),
 rounding to fp16 where the contract stores fp16 (key, value, normed, conv output).
 """
@@ -233,6 +238,34 @@ def test_ple_forward_streams(device, bsz, seq, ksize, dilation, with_state):
         assert torch.equal(t[k], v), f"ple_forward_streams modified input {k}"
 
 
+@pytest.mark.parametrize("seq", [1, 5, 40, 300])
+@pytest.mark.parametrize("ksize, dilation", [(4, 3), (2, 1), (1, 3)])
+@pytest.mark.parametrize("with_state", [False, True], ids = ["nostate", "state"])
+@pytest.mark.parametrize("norm_dtype", [torch.half, torch.bfloat16], ids = ["half", "bf16"])
+@torch.inference_mode()
+def test_ple_forward_streams_prefill(device, seq, ksize, dilation, with_state, norm_dtype):
+    """The same update as ple_forward_streams, added into the streams, scaled by keep; tail is the end of conv_stream"""
+    H, D, ple_dim = 4, 256, 64
+    eps, gate_scale = 1e-6, 1.0 / math.sqrt(D)
+    t = make_ple_inputs(device, 1, seq, H, D, ple_dim, ksize, dilation, with_state, norm_dtype)
+    ref = ref_forward_streams(t, eps, gate_scale, dilation)
+    window = (ksize - 1) * dilation
+    keep = torch.ones(seq, device = device)
+    keep[seq // 2] = 0.0
+    for n, k in ((window + seq, None), (window, keep)):
+        streams = t["streams"][0].clone()
+        tail = torch.empty(H * D, n, dtype = torch.half, device = device)
+        ext.ple_forward_streams_prefill(streams, t["emb"][0], t["key_w"], t["value_w"], t["norm_key_w"], t["norm_query_w"],
+                                        t["norm_conv_w"], t["conv_w"], t["conv_state"][0] if with_state else None, k,
+                                        eps, 1.0, gate_scale, dilation, tail)
+        end = ref["conv_stream"][0, :, window + seq - n:]
+        assert ((tail.double().cpu() - end).abs() <= 2 * ULP16 * end.abs() + 2.0 ** -24).all()
+        delta = ref["delta"][0] * (k.double().cpu()[:, None, None] if k is not None else 1.0)
+        bound = 2 * ULP16 * ref["gated"].abs() + 3 * ULP16 * (ref["conv_abs"] + ref["conv_out"].abs()) + 4e-6
+        err = (streams.double().cpu() - t["streams"][0].double().cpu() - delta).abs()
+        assert (err <= bound[0]).all(), f"max excess {(err - bound[0]).max().item():.3g}"
+
+
 @pytest.mark.parametrize("norm_dtype", [torch.half, torch.bfloat16])
 @pytest.mark.parametrize("H, D, ple_dim", [(4, 2048, 256), (2, 12, 8), (1, 1024, 128)])
 @torch.inference_mode()
@@ -408,7 +441,7 @@ def test_ple_forward_streams_decode(device, norm_dtype, ksize, dilation, with_st
         streams, t["emb"], t["key_w"], t["value_w"],
         t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
         cs_arg, key_buf, val_buf,
-        eps, 1.0, gate_scale, dilation, keep_scale,
+        eps, 1.0, gate_scale, dilation, keep_scale, 0, False,
     )
 
     if with_state:
@@ -453,7 +486,7 @@ def test_ple_forward_streams_decode_convless(device, norm_dtype, norm_bias):
     ext.ple_forward_streams_decode(
         out_streams, emb, kv_w.narrow(1, 0, H * D), kv_w.narrow(1, H * D, D),
         norm_key_w, norm_query_w, None, None, None,
-        key_buf, val_buf, eps, norm_bias, gate_scale, 1, 1.0,
+        key_buf, val_buf, eps, norm_bias, gate_scale, 1, 1.0, 0, False,
     )
     torch.testing.assert_close(out_streams - streams, ref_delta, rtol = 1e-4, atol = 1e-5)
 
@@ -489,7 +522,7 @@ def test_ple_forward_streams_decode_multistep(device):
         ext.ple_forward_streams_decode(
             st_dec, emb_s, t["key_w"], t["value_w"],
             t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
-            cs_dec, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0,
+            cs_dec, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0, 0, False,
         )
         torch.testing.assert_close(cs_dec, cs_ref[0], rtol = 2 * ULP16, atol = 1e-3)
         torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)
@@ -525,7 +558,7 @@ def test_ple_forward_streams_decode_multitok(device, seq, with_conv):
         ext.ple_forward_streams_decode(
             st_dec, t["emb"], t["key_w"], t["value_w"],
             t["norm_key_w"], t["norm_query_w"], t["norm_conv_w"], t["conv_w"],
-            cs_dec, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0,
+            cs_dec, key_buf, val_buf, eps, 1.0, gate_scale, dilation, 1.0, 0, False,
         )
         torch.testing.assert_close(cs_dec, cs_ref, rtol = 2 * ULP16, atol = 1e-3)
         torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)
@@ -541,6 +574,6 @@ def test_ple_forward_streams_decode_multitok(device, seq, with_conv):
         ext.ple_forward_streams_decode(
             st_dec, t["emb"], t["key_w"], t["value_w"],
             t["norm_key_w"], t["norm_query_w"], None, None, None,
-            key_buf, val_buf, eps, 1.0, gate_scale, 1, 1.0,
+            key_buf, val_buf, eps, 1.0, gate_scale, 1, 1.0, 0, False,
         )
         torch.testing.assert_close(st_dec, st_ref, rtol = 2e-3, atol = 2e-3)

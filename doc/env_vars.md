@@ -203,6 +203,11 @@ step are gathered ahead of time on the C++ gather pool. Layers the fused kernel 
 (head or value norms, branch scales, quantized or biased key/value projections) keep the general
 path. Set to `0` to run decode through the general path with no decode prefetch.
 
+### `EXL3_PLE_PREFILL` (default: `1`)
+
+Prefill of the PLE layer for one sequence runs as two kernels that add the update into the streams
+in place (`ple_forward_streams_prefill`). Set to `0` for the general path.
+
 ### `EXL3_BC_DSA_DEBUG` (default: `0`)
 
 Raise errors encountered while building the graphed DSA path instead of silently declining to

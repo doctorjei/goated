@@ -307,6 +307,8 @@ __device__ __forceinline__ float ple_read_weight_scalar(const weight_t* addr)
         return __half2float(*addr);
 }
 
+#include "ple_prefill.cuh"
+
 template <typename weight_t, bool HAS_CONV>
 __global__ __launch_bounds__(PLE_DEC_THREADS)
 void ple_decode_fused_kernel
@@ -496,6 +498,8 @@ void ple_decode_fused_kernel
     }
 }
 
+#include "ple_decode_step.cuh"
+
 void ple_forward_streams_decode
 (
     at::Tensor streams,                          // (1, S, H, D) fp32 contiguous, updated in place
@@ -513,7 +517,9 @@ void ple_forward_streams_decode
     double norm_bias,
     double gate_scale,
     int64_t conv_dilation,
-    double keep_scale
+    double keep_scale,
+    int64_t state_at,                            // first column of the state in conv_state
+    bool history                                 // keep the state and the new columns, right-aligned in conv_state
 )
 {
     py::gil_scoped_release release;
@@ -580,9 +586,48 @@ void ple_forward_streams_decode
         norm_conv_ptr = norm_conv_w->data_ptr();
     }
 
+    const bool step = has_conv && conv_state_ptr && S <= PLE_STEP_MAX && ple_decode_step_ok(D, conv_k, conv_dilation);
+    TORCH_CHECK(step ? 0 <= state_at && state_at + PLE_WINDOW <= conv_state->size(1) &&
+                       (!history || PLE_WINDOW + S <= conv_state->size(1) + 1) : !state_at && (!history || !has_conv),
+                "ple_forward_streams_decode: bad state window, or no history for this conv");
+
     at::Tensor emb2 = emb.view({S, emb.size(2)});
     at::mm_out(key_buf, emb2, key_w);
     at::mm_out(val_buf, emb2, value_w);
+
+    if (step)
+    {
+        const auto launch_step = [&] (auto tag_w)
+        {
+            using wt = decltype(tag_w);
+            ple_decode_step_launch<wt, PLE_STEP_MAX>
+            (
+                (int) S,
+                stream,
+                (float*) streams.data_ptr(),
+                (const half*) key_buf.data_ptr(),
+                (const half*) val_buf.data_ptr(),
+                (const wt*) norm_key_w.data_ptr(),
+                (const wt*) norm_query_w.data_ptr(),
+                (const wt*) norm_conv_ptr,
+                conv_w_ptr,
+                conv_state_ptr,
+                (int) H,
+                (int) D,
+                state_stride,
+                (int) state_at,
+                history,
+                (float) rms_eps,
+                (float) norm_bias,
+                (float) gate_scale,
+                (float) keep_scale
+            );
+        };
+        if (w_dtype == at::kHalf) launch_step(half{});
+        else                      launch_step(ple_bfloat16{});
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
 
     auto launch = [&] (auto tag_w, auto tag_conv)
     {

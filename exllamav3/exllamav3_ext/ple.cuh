@@ -52,6 +52,25 @@ void ple_forward_streams
     at::Tensor conv_stream
 );
 
+void ple_forward_streams_prefill
+(
+    at::Tensor streams,
+    const at::Tensor& emb,
+    const at::Tensor& key_w,
+    const at::Tensor& value_w,
+    const at::Tensor& norm_key_w,
+    const at::Tensor& norm_query_w,
+    const at::Tensor& norm_conv_w,
+    const at::Tensor& conv_w,
+    const c10::optional<at::Tensor>& conv_state,
+    const c10::optional<at::Tensor>& keep,
+    double rms_eps,
+    double norm_bias,
+    double gate_scale,
+    int64_t conv_dilation,
+    at::Tensor tail
+);
+
 void ple_forward_streams_decode
 (
     at::Tensor streams,
@@ -69,5 +88,10 @@ void ple_forward_streams_decode
     double norm_bias,
     double gate_scale,
     int64_t conv_dilation,
-    double keep_scale
+    double keep_scale,
+    int64_t state_at,
+    bool history
 );
+
+// Whether decode steps keep the history of a speculative pass for a conv of this shape
+bool ple_decode_step_ok(int64_t D, int64_t taps, int64_t dilation);
