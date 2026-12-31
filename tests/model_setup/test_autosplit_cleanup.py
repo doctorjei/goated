@@ -27,7 +27,13 @@ class FakeStc:
     def begin_deferred_load(self, arena = True):
         pass
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot = False):
+        pass
+
+    def commit_deferred_load(self):
+        pass
+
+    def release_arena(self, device = None):
         pass
 
     def abort_deferred_load(self):
