@@ -11,6 +11,7 @@
 #include "norm.cuh"
 #include "hgemm.cuh"
 #include "gguf_gemm.cuh"
+#include "head_screen.cuh"
 #include "turing/fa75.cuh"
 #include "rope.cuh"
 #include "activation.cuh"
@@ -320,6 +321,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hgemm", &hgemm, "hgemm");
     m.def("gguf_q6k_gemm", &gguf_q6k_gemm, "gguf_q6k_gemm");
     m.def("gguf_dequant_rows", &gguf_dequant_rows, "gguf_dequant_rows");
+    m.def("head_screen_supported", &head_screen_supported, "head_screen_supported");
+    m.def("head_sketch", &head_sketch, "head_sketch");
+    m.def("head_screen_scratch", &head_screen_scratch, "head_screen_scratch");
+    m.def("head_screen", &head_screen, "head_screen");
+    m.attr("HEAD_SCREEN_EXACT") = HEAD_SCREEN_EXACT;
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
     m.def("igemm_recon", &igemm_recon, "igemm_recon");

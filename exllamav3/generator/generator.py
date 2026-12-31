@@ -22,6 +22,7 @@ from .draft_confidence import DraftConfidenceCalibrator
 from ..model.moe_cpu_host import set_moe_cpu_hot
 from ..model.moe_cpu_affinity import sync_host_torch_threads
 from ..modules.block_sparse_mlp_cpu import promote_tick
+from ..modules.linear import Linear
 from .job import Job
 from .pagetable import prev_ids
 from .filter import Filter
@@ -1934,35 +1935,56 @@ class Generator:
         )
 
 
-    def _launch_greedy(self, logits: torch.Tensor, pinned: torch.Tensor) -> bool:
+    def _screening_head(self, jobs: list):
+        """The output layer, when the next pass needs no more of it than the largest logit of every position and it can find
+        those without computing all the others (LinearGGUF.screen)"""
+        if _NO_BATCH_READBACK or self.solospec_draft or len(jobs) != 1:
+            return None
+        job = jobs[0]
+        if (
+            len(job.sequences) != 1 or not self._greedy_only(job) or job.filters or job.checkpoint is not None
+            or job.new_tokens < job.min_new_tokens or job.sampler.reqs_past_ids or self.model.loaded_tp
+        ):
+            return None
+        lm = self.model.modules[self.model.logit_layer_idx]
+        return lm if isinstance(lm, Linear) and "forward" not in lm.__dict__ and lm.screens() else None
+
+
+    def _launch_greedy(self, job, logits: torch.Tensor, pinned: torch.Tensor, head = None) -> bool:
         """The largest logit of every position in one launch, for the only job of a pass. logits (1, W, vocab), pinned (1, W): the
-        device writes the tokens there itself, over -1, for _sync_verify_pass to wait for. False where the sampler has to run"""
-        if not logits.is_cuda or not logits.is_contiguous() or logits.dtype not in (torch.half, torch.float):
+        device writes the tokens there itself, over -1, for _sync_verify_pass to wait for. With head (_screening_head) logits are
+        its inputs instead; -2 then stands for positions it could not decide. False where the sampler has to run"""
+        limit = min(logits.shape[-1], self.tokenizer.actual_vocab_size) if head is None else self.tokenizer.actual_vocab_size
+        if head is None and (
+            not logits.is_cuda or not logits.is_contiguous() or logits.dtype not in (torch.half, torch.float)
+        ):
             return False
-        limit = min(logits.shape[-1], self.tokenizer.actual_vocab_size)
-        need = logits.shape[1] * ext.FUSED_SAMPLER_MAX_BLOCKS * 3
-        ws = self._greedy_workspace
-        if ws is None or ws.device != logits.device or ws.numel() < need:
-            self._greedy_workspace = ws = torch.empty(need, dtype = torch.float, device = logits.device)
         pinned.fill_(-1)
         out = ext.pinned_cuda_view(pinned, logits.device.index)
-        ext.fused_sampler(logits.view(-1, logits.shape[-1]), None, None, out, ws, limit, 1.0, 0.0, 0, 0, 0, 0, 1.0, 1.0, None)
-        self._greedy_pass = pinned
+        if head is not None:
+            head.inner.launch_largest(logits, out.view(-1, 1), limit, -2)
+        else:
+            need = logits.shape[1] * ext.FUSED_SAMPLER_MAX_BLOCKS * 3
+            ws = self._greedy_workspace
+            if ws is None or ws.device != logits.device or ws.numel() < need:
+                self._greedy_workspace = ws = torch.empty(need, dtype = torch.float, device = logits.device)
+            ext.fused_sampler(logits.view(-1, logits.shape[-1]), None, None, out, ws, limit, 1.0, 0.0, 0, 0, 0, 0, 1.0, 1.0, None)
+        self._greedy_pass = job, logits, pinned, head
         return True
 
 
-    def _stage_samples(self, job, logits: torch.Tensor, pinned: torch.Tensor, alone: bool = False) -> list[tuple]:
+    def _stage_samples(self, job, logits: torch.Tensor, pinned: torch.Tensor, alone: bool = False, head = None) -> list[tuple]:
         """
         Launch the job's sampler for every position of logits (1, W, vocab), when none depends on the token of another, and stage
         the tokens in pinned (1, W). The launches and the RNG draws are in the order of the serial loop. alone: it is the only job
-        of the pass. Returns what receive_logits does, for each position
+        of the pass. head: see _launch_greedy. Returns what receive_logits does, for each position
         """
         W = logits.shape[1]
         if (W > 1 or alone) and self._greedy_only(job):
             for _ in range(W):
                 job.rng.randint(0, (1 << 32) - 1)
             tokens = pinned
-            if not (alone and self._launch_greedy(logits, pinned)):
+            if not (alone and self._launch_greedy(job, logits, pinned, head)):
                 tokens = job.sampler.forward(logits, None, 0, self.tokenizer).view(1, W)
                 if tokens.is_cuda:
                     tokens = pinned.copy_(tokens, non_blocking = True)
@@ -1991,8 +2013,13 @@ class Generator:
         promote_tick(config.infer_params)
         greedy = getattr(self, "_greedy_pass", None)
         if greedy is not None:
-            pinned, self._greedy_pass = greedy, None
+            (job, logits, pinned, head), self._greedy_pass = greedy, None
             ext.host_wait_values(pinned, -1, 200)
+            if pinned.min().item() < 0:
+                # The screen could not decide (inputs that are not finite, too many equal logits): the full output layer
+                self._launch_greedy(job, head.forward(logits, {}), pinned)
+                self._greedy_pass = None
+                ext.host_wait_values(pinned, -1, 200)
         else:
             torch.cuda.current_stream(device).synchronize()
         if handoff_hot:
@@ -2124,10 +2151,16 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        # Without the output layer where its largest logits are all that is wanted; batch_logits are its inputs then
+        head = self._screening_head(batch_jobs)
+        if head is not None:
+            params["skip_lm_head"] = True
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,
         )
+        if head is not None:
+            batch_logits = head.prepare_for_device(batch_logits, params)
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
@@ -2156,6 +2189,8 @@ class Generator:
         for job in batch_jobs:
             job.prepare_logit_mask()
             job.prepare_sampling_past_ids()
+        if head is not None and not self._greedy_only(batch_jobs[0]):
+            batch_logits, head = head.forward(batch_logits, {}), None
 
         # TODO: Batch sampling
         # Pass to jobs to sample
@@ -2210,7 +2245,7 @@ class Generator:
                 if a == b: continue
                 k = len(launched)
                 token_logits = batch_logits[a:b, :, :]
-                launched.append((job, token_logits, self._stage_samples(job, token_logits, pinned[k:k + 1], batch_size == 1)[0]))
+                launched.append((job, token_logits, self._stage_samples(job, token_logits, pinned[k:k + 1], batch_size == 1, head)[0]))
             if launched:
                 self._sync_verify_pass(batch_logits.device)
                 # The sampled tokens are the next forward's inputs
@@ -2271,7 +2306,7 @@ class Generator:
                 if not batchable:
                     continue
                 rng_state = job.rng.getstate()
-                samples = self._stage_samples(job, batch_logits[a:b, :, :], pinned_w[r:r + 1, :W], batch_size == 1)
+                samples = self._stage_samples(job, batch_logits[a:b, :, :], pinned_w[r:r + 1, :W], batch_size == 1, head)
                 staged_jobs[id(job)] = (samples, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
