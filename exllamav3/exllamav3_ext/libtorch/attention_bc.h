@@ -143,6 +143,7 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("raw_plane"),
     py::arg("pool_plane")
 )
+.def("set_qsa_rows", &BC_Attention::set_qsa_rows, py::arg("scale"))
 .def("set_dsa", &BC_Attention::set_dsa,
     py::arg("q_in_norm_w"),
     py::arg("q_in_norm_b"),

@@ -39,6 +39,7 @@
 #include "quant/exl3_moe_coop.cuh"
 #if defined(USE_ROCM)
     #include "rocm/gdn_prefill.cuh"
+    #include "rocm/qsa_prefill.cuh"
     #include "rocm/quant/exl3_group_rdna.cuh"
     #include "rocm/weights_ahead.cuh"
 #endif
@@ -378,6 +379,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gdn_prefill", &gdn_prefill, "gdn_prefill",
           py::arg("qkv"), py::arg("a"), py::arg("b"), py::arg("z"), py::arg("consts"), py::arg("state_in"), py::arg("state_out"),
           py::arg("out"), py::arg("num_k_heads"), py::arg("beta_scale"), py::arg("norm_eps"), py::arg("gate_act"));
+    m.def("qsa_prefill_supported", &qsa_prefill_supported, "qsa_prefill_supported");
+    m.def("qsa_select", &qsa_select, "qsa_select",
+          py::arg("q_idx"), py::arg("pooled"), py::arg("table"), py::arg("pos0"), py::arg("lists"), py::arg("counts"));
+    m.def("qsa_attend", &qsa_attend, "qsa_attend",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("lists"), py::arg("counts"), py::arg("pos0"), py::arg("scale"),
+          py::arg("gate"), py::arg("out"));
+    m.def("qsa_attend_rows", &qsa_attend_rows, "qsa_attend_rows",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("chosen"), py::arg("table"), py::arg("pos0"), py::arg("scale"),
+          py::arg("gate"), py::arg("out"));
 #endif
     m.def("gdn_ba_gemv", &gdn_ba_gemv, "gdn_ba_gemv");
     m.def("gdn_lowrank_gemv_f", [](const at::Tensor& x, const at::Tensor& w_t, at::Tensor& y)

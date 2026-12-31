@@ -281,6 +281,11 @@ prefill chunks of 256 rows or more whose compression ratio and head dimension ar
 in the supported range. Quantized caches dequantize to FP16 once per chunk and run the FP16 union
 kernel (see `EXL3_QSA_DEQUANT_TOKENS`). Set to `0` to disable.
 
+### `EXL3_QSA_PREFILL` (ROCm RDNA3; default: `1`)
+
+QSA prefill of one sequence over an fp16 cache runs the block selection and the attention in one
+launch each (`qsa_select`, `qsa_attend`). Set to `0` for the Triton path.
+
 ### `EXL3_QSA_DEQUANT_TOKENS` (default: `131072`)
 
 Transient VRAM budget, in tokens, of the FP16 K/V that a quantized QSA cache's union sparse
