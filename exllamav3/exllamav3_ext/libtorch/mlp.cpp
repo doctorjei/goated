@@ -1,5 +1,6 @@
 #include <Python.h>
 #include "mlp.h"
+#include "exl3_group.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -29,6 +30,27 @@ void BC_GatedMLP::run_bszN_gr
     at::Tensor gu_n      = slot_pair_view(gu, num_tokens);
     at::Tensor a_n       = a.slice(1, 0, num_tokens);
     at::Tensor down_xh_n = down_xh.slice(1, 0, num_tokens);
+
+#if defined(USE_ROCM)
+    // A few rows: gate and up in one launch, down in another, which applies the activation to its input
+    if (!graph && !active_lora && act_silu && act_limit == 0.0f && gate && up && num_tokens <= EXL3_GROUP_MAX_ROWS)
+    {
+        const at::Tensor gate_out = gu_n.select(0, 0), up_out = gu_n.select(0, 1);
+        Exl3Group first, second;
+        first.add(*gate, gate_out);
+        first.add(*up, up_out);
+        second.add(*down, d);
+        if (second.fits && gu_n.dtype() == at::kFloat && first.launch(x))
+        {
+            if (!second.launch(up_out, &gate_out))
+            {
+                silu_mul_gr(gate_out.unsqueeze(0), up_out.unsqueeze(0), a_n, act_limit, nullptr);
+                exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, nullptr);
+            }
+            return;
+        }
+    }
+#endif
 
     if (gu_ptrs_trellis)
     {

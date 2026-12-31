@@ -19,6 +19,7 @@ namespace cg = cooperative_groups;
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_mgemv_rdna.cuh"
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+    #include "../rocm/quant/exl3_group_rdna.cuh"
 #endif
 #include <vector>
 
@@ -231,6 +232,12 @@ int exl3_gemm_gr
     }
 
 #if defined(USE_ROCM)
+    // Few rows of a 4- or 5-bit matrix outside a graph: one launch (rocm/quant/exl3_group_rdna.cu)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && !graph && !half_k && size_m <= EXL3_GROUP_MAX_ROWS)
+    {
+        const Exl3GroupMatrix w = {B_ptr, suh_ptr, svh_ptr, C_ptr, size_n, size_n, c_fp32};
+        if (exl3_group_launch(A_ptr, nullptr, size_m, size_k, &w, 1, K, cb, nullptr, device, stream)) return 94;
+    }
     // RDNA: m = 1..8 take the multi-row fdot2 GEMV (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
     // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
     if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8

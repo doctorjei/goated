@@ -916,9 +916,11 @@ class GatedMLP(Module):
             )
             if mgu is not None or can_separate:
                 out_f = mgu.out_features if mgu is not None else g0.out_features
+                # RDNA3 takes a few rows through the MLP in two launches, with fp32 between them (libtorch/mlp.cpp)
+                gu_dtype = torch.float if hasattr(ext, "exl3_group_enable") else self.interm_dtype
                 self.bsz1_pa_args = [
                     (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
-                    (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
+                    (device, (2, MAX_BSZN, out_f), gu_dtype, "a1"),
                     (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
                     (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
                 ]
@@ -1015,7 +1017,7 @@ class GatedMLP(Module):
                 d = None
                 for r0 in range(0, rows, sub):
                     r1 = min(r0 + sub, rows)
-                    d_sub = self._forward_chunk(x2[:, r0:r1], params, r, None)
+                    d_sub = self._forward_chunk(x2[:, r0:r1], params, r, out_dtype)
                     if d is None:
                         d = torch.empty((1, rows, d_sub.shape[-1]), dtype = d_sub.dtype, device = d_sub.device)
                     d[:, r0:r1].copy_(d_sub)
@@ -1039,6 +1041,8 @@ class GatedMLP(Module):
     ) -> torch.Tensor:
         bsz, q_len, dim = x.shape
         d = None
+        # A single slice can round straight to the caller's type
+        d_dtype = out_dtype if len(r) == 1 else None
 
         use_lora = params.get("use_lora", True)
         gu_lora = use_lora and self._lora_gu
@@ -1087,7 +1091,7 @@ class GatedMLP(Module):
                     )
                     out_shape = g.shape[:-1] + (down_inner.out_features,)
                     del g, u, gc, uc
-                    d_ = down_inner.reconstruct_igemm_quantized(xq, row_scales, out_shape, down_lin.out_dtype)
+                    d_ = down_inner.reconstruct_igemm_quantized(xq, row_scales, out_shape, d_dtype or down_lin.out_dtype)
                     if down_lin.trim_padded_out and down_lin.out_features != down_lin.out_features_unpadded:
                         d_ = d_[..., :down_lin.out_features_unpadded].contiguous()
                     if down_lin.pre_scale != 1.0:
@@ -1101,7 +1105,7 @@ class GatedMLP(Module):
                     if self.interm_div != 1.0:
                         u *= 1.0 / self.interm_div   # act(g) * u is linear in u
                     self.activation_fn_call(g, u, a, self.act_limit)
-                    d_ = down_lin.forward(a, params)
+                    d_ = down_lin.forward(a, params, d_dtype)
 
                 if d is None: d = d_
                 else: d += d_
