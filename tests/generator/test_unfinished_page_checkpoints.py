@@ -8,7 +8,7 @@ import torch
 
 from exllamav3.constants import PAGE_SIZE
 from exllamav3.generator.job import Job
-from test_cache_salt import _FakeRecurrentCache as FakeRecurrentCache, _StubGenerator as StubGenerator
+from testlib.generator import FakeRecurrentCache, StubGenerator
 
 pytestmark = pytest.mark.nogpu
 
