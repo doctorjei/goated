@@ -17,6 +17,7 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 | `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
 | `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
+| `EXL3_INT8_PREFILL` | `1` | `0` | RDNA3 multiplies fp16 as fast, with outputs closer to the original model's |
 
 ## Attention
 
@@ -138,11 +139,32 @@ Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R
 without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
 for A/B testing.
 
+### `EXL3_GR_MIX_Q8` (ROCm RDNA3; default: `1`)
+
+Decode-sized gated residual mixes of GGUF files compute from the file's Q8_0 blocks in one launch
+(`gr_mix_q8`). Set to `0` for the fp16 kernels.
+
+### `EXL3_GR_PREFILL` (ROCm RDNA3; default: `1`)
+
+Prefill mixes of GGUF files compute from the Q8_0 blocks as well, with the streams kept in fp16
+tiles between the sites (`gr_prefill`). With `EXL3_GR_MIX_Q8` also on, the fp16 copies of the
+projections are released after loading. Set to `0` for the Triton path.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
 the decode step of a linear-attention layer runs as one graph-captured C++ call. Set to `0` to
 force the torch path, for A/B testing.
+
+### `EXL3_GDN_PREFILL` (ROCm RDNA3; default: `1`)
+
+Prefill passes of more than 32 tokens run the gates, the delta rule and the output norm of a
+gated-delta-net layer in one launch (`gdn_prefill`). Set to `0` for the chunked scan.
+
+### `EXL3_GDN_STEP` (ROCm RDNA3; default: `1`)
+
+Decode passes of a few rows of one sequence leave their update of the recurrent state to a later
+pass, which applies several at once. Set to `0` to have every pass write the state.
 
 ### `EXL3_GDN_SUB_CHUNK` (default: `2048`)
 
@@ -189,6 +211,11 @@ one fused kernel per stream, and when the n-gram table streams from disk the row
 step are gathered ahead of time on the C++ gather pool. Layers the fused kernel does not cover
 (head or value norms, branch scales, quantized or biased key/value projections) keep the general
 path. Set to `0` to run decode through the general path with no decode prefetch.
+
+### `EXL3_PLE_PREFILL` (default: `1`)
+
+Prefill of the PLE layer for one sequence runs as two kernels that add the update into the streams
+in place (`ple_forward_streams_prefill`). Set to `0` for the general path.
 
 ### `EXL3_BC_DSA_DEBUG` (default: `0`)
 
@@ -251,6 +278,11 @@ blocks any row of a group selected are loaded from the K/V cache once and masked
 prefill chunks of 256 rows or more whose compression ratio and head dimension are powers of two
 in the supported range. Quantized caches dequantize to FP16 once per chunk and run the FP16 union
 kernel (see `EXL3_QSA_DEQUANT_TOKENS`). Set to `0` to disable.
+
+### `EXL3_QSA_PREFILL` (ROCm RDNA3; default: `1`)
+
+QSA prefill of one sequence over an fp16 cache runs the block selection and the attention in one
+launch each (`qsa_select`, `qsa_attend`). Set to `0` for the Triton path.
 
 ### `EXL3_QSA_DEQUANT_TOKENS` (default: `131072`)
 
@@ -419,7 +451,7 @@ per-expert MoE dequant path (small row counts per expert), the rotated-basis pip
 (input Hadamard → GEMM → output Hadamard) is kept. Set to `1` to force the rotated-basis
 pipeline everywhere, for A/B testing.
 
-### `EXL3_INT8_PREFILL` (default: `1`; CUDA `sm_80+` and ROCm RDNA3/RDNA4)
+### `EXL3_INT8_PREFILL` (default: `1` on CUDA `sm_80+`, `0` on ROCm; RDNA3/RDNA4)
 
 INT8 tensor-core prefill path for `mul1`-quantized `LinearEXL3` layers up to
 `EXL3_INT8_PREFILL_MAX_K` (128-aligned shapes, fp16 activations) when the reconstruct-then-GEMM
@@ -433,7 +465,7 @@ automatically fall back to the fp16 reconstruct path. On ROCm the fused MoE kern
 has its own switch, `EXL3_ROCM_MOE_INT8`.
 
 - `0`: disables the path (always uses fp16 reconstruct + `hgemm_recon`).
-- `1` (default): custom INT8 GEMM (`igemm_had_dequant`; `mma.sync.aligned.m16n8k32` on CUDA,
+- `1` (default on CUDA): custom INT8 GEMM (`igemm_had_dequant`; `mma.sync.aligned.m16n8k32` on CUDA,
   `v_wmma_i32_16x16x16_iu8` on RDNA3/RDNA4 in `rocm/igemm_had_rocm.cu`) with the 128-point output
   Hadamard, dequantization scales, and `svh` sign vector fused into the shared-memory epilogue.
   Allocates no `int32` accumulator scratch buffer and delivers ~1.5–2.3× long-chunk prefill
@@ -491,6 +523,17 @@ Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after
 and synchronize after each probe and measurement launch, naming it first, so a launch that never
 completes is identified instead of hanging silently. Autotune-only; it does not affect tuned
 launches.
+
+### `EXL3_HEAD_SCREEN` (default: `1`)
+
+Greedy sampling and DFlash2 drafting over a Q6_K output layer find the largest logits with a small
+sketch of the weights and compute only those in full. The sketch takes 0.31 of the layer's size and
+is made at first use. Set to `0` to compute all logits.
+
+### `EXL3_WEIGHTS_AHEAD` (ROCm; default: unset)
+
+Reads the weights of the coming decode kernels into the last-level cache of an RDNA3 GPU while the
+current ones compute. Unset: on for `gfx1151` only. Set to `1` or `0` to force it on or off.
 
 ## Runtime LoRA
 
@@ -556,6 +599,23 @@ Fallback value for when `-mcl` is not set.
 
 Worker thread count, set per component via `config.infer_params.moe_cpu_threads` /
 `draft_moe_cpu_threads`. Takes precedence over `EXL3_MOE_CPU_THREADS` below when set.
+
+### `EXL3_GOAT_CACHE_MB` (default: `0`)
+
+Default for `Config.infer_params.goat_cache_mb`: MiB of VRAM per device for the experts of Goat
+models. The experts in use stay there, the others in pinned host memory or the model file, and are
+copied when a token is routed to them. `0` keeps every expert in VRAM.
+
+### `EXL3_GOAT_HOST_MB` (default: unset)
+
+Default for `Config.infer_params.goat_host_mb`: MiB of pinned host memory for the experts that
+`EXL3_GOAT_CACHE_MB` leaves out of VRAM. Unset: as much as they need, up to 3 GiB less than what is
+available. Experts that do not fit are read from the file whenever they are used.
+
+### `EXL3_GOAT_MOE_FUSED` (default: `1`)
+
+Router and experts of a Goat MoE layer run in one call where there are kernels for it (`goat_moe`,
+`goat_moe_prompt`). Set to `0` to run them one by one.
 
 ### `EXL3_MOE_CPU_THREADS` (default: physical cores minus `EXL3_MOE_HOST_CORES`; `cpu_count // 2` if that is `0`, pinning is off, or the topology is unreadable)
 
@@ -1218,6 +1278,11 @@ Default for `Config.infer_params.vision_pinned`: store the vision component's li
 weights (fp16 or EXL3 trellis) in pinned host memory instead of VRAM, computing straight from
 a zero-copy device alias. Trades vision-tower speed for VRAM. Set before loading the vision
 component.
+
+### `EXL3_DFLASH2_ROUND` (default: `1`)
+
+Runs a DFlash2 draft round as one C++ call where the drafter's modules allow it. Set to `0` to run
+the modules from Python.
 
 ### `EXL3_DFLASH2_HOST_CB` (default: `1`)
 
