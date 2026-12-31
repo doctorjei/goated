@@ -206,3 +206,48 @@ void gguf_q6k_gemm(const at::Tensor& w, const at::Tensor& x, at::Tensor y)
     else           q6k_run<half, half>(w, x, y, stream);
     cuda_check(cudaPeekAtLastError());
 }
+
+// A thread to a value, a block of threads to a superblock of Q6_K or eight blocks of Q8_0 (half scale, int8 values[32])
+template <bool Q6K, typename TY>
+__global__ __launch_bounds__(256) void gguf_dequant_rows_kernel(const uint8_t* __restrict__ rows, TY* __restrict__ out)
+{
+    const int t = threadIdx.x;
+    float v;
+    if constexpr (Q6K)
+    {
+        const uint8_t* q = rows + (size_t) blockIdx.x * Q6K_BLOCK_BYTES;
+        const int j = t & 127;
+        const int code = ((q[(t >> 7) * 64 + (j & 63)] >> ((j >> 6) * 4)) & 15) | (((q[128 + (t >> 7) * 32 + (j & 31)] >> ((j >> 5) * 2)) & 3) << 4);
+        v = (float) (int8_t) q[192 + (t >> 4)] * __half2float(*(const half*) (q + 208)) * (float) (code - 32);
+    }
+    else
+    {
+        const uint8_t* q = rows + ((size_t) blockIdx.x * 8 + (t >> 5)) * 34;
+        v = (float) (int8_t) q[2 + (t & 31)] * __half2float(*(const half*) q);
+    }
+    q6k_store(out + (size_t) blockIdx.x * 256 + t, v);
+}
+
+void gguf_dequant_rows(const at::Tensor& rows, int type, at::Tensor out)
+{
+    const bool q6k = type == 14, yf = out.dtype() == at::kFloat;
+    TORCH_CHECK(q6k || type == 8, "gguf_dequant_rows: unsupported type");
+    TORCH_CHECK(yf || out.dtype() == at::kHalf, "gguf_dequant_rows: out must be half or float");
+    TORCH_CHECK(out.is_cuda() && (rows.is_cuda() ? rows.device() == out.device() : rows.is_pinned()), "gguf_dequant_rows: bad devices");
+    const int64_t blocks = out.numel() / 256;
+    TORCH_CHECK(out.numel() == blocks * 256 && (int64_t) rows.nbytes() == blocks * (q6k ? Q6K_BLOCK_BYTES : 8 * 34) &&
+                rows.is_contiguous() && out.is_contiguous(), "gguf_dequant_rows: bad shapes");
+    if (!blocks) return;
+
+    const at::cuda::OptionalCUDAGuard device_guard(out.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const auto launch = [&](auto* p)
+    {
+        const uint8_t* in = (const uint8_t*) rows.data_ptr();
+        if (q6k) gguf_dequant_rows_kernel<true><<<(unsigned int) blocks, 256, 0, stream>>>(in, p);
+        else     gguf_dequant_rows_kernel<false><<<(unsigned int) blocks, 256, 0, stream>>>(in, p);
+    };
+    if (yf) launch((float*) out.data_ptr());
+    else    launch((half*) out.data_ptr());
+    cuda_check(cudaPeekAtLastError());
+}

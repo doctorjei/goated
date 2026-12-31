@@ -156,7 +156,7 @@ __global__ __launch_bounds__(WAVES * 32) void gemm
                 sa[4] = e.x; sa[5] = e.y; sa[6] = e.z; sa[7] = e.w;
             }
             #pragma unroll
-            for (int i = 0; i < I; ++i) acc[i] += sa[i] * (w0s * (float) c0[i] + w1s * (float) c1[i]);
+            for (int i = 0; i < I; ++i) acc[i] = fmaf(sa[i], fmaf(w0s, (float) c0[i], w1s * (float) c1[i]), acc[i]);      // as head_screen.cu does
         }
     }
 

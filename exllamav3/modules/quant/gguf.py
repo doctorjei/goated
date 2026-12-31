@@ -1,6 +1,10 @@
 from __future__ import annotations
+import os
 import torch
 from ...ext import exllamav3_ext as ext
+
+# Debug/A-B switch
+_head_screen_enable = os.environ.get("EXL3_HEAD_SCREEN", "1") != "0"
 
 
 class LinearGGUF:
@@ -24,9 +28,11 @@ class LinearGGUF:
         self.out_features = out_features
         self.blocks = blocks
         self.out_dtype = out_dtype
+        self._screen = None
 
     def unload(self):
         self.blocks = None
+        self._screen = None
 
     def storage_bytes(self) -> int:
         return self.blocks.nbytes
@@ -53,3 +59,26 @@ class LinearGGUF:
         y = torch.empty((x.numel() // self.in_features, self.out_features), dtype = out_dtype or self.out_dtype or torch.half, device = x.device)
         ext.gguf_q6k_gemm(self.blocks, x.reshape(-1, self.in_features).contiguous(), y)
         return y.view(x.shape[:-1] + (self.out_features,))
+
+    def screen(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """
+        What ext.head_screen takes to find the largest logits of a few rows without computing all of them: a sketch of the
+        weights, 0.31 of their size, and the scratch for it. Made at first use; None where there is only the full product
+        """
+        if not _head_screen_enable:
+            return None
+        if self._screen is None:
+            sketch = None
+            if hasattr(ext, "head_screen") and ext.head_screen_supported(self.blocks.device.index):
+                sketch = ext.head_sketch(self.blocks)
+            self._screen = () if sketch is None else (sketch, ext.head_screen_scratch(self.blocks))
+        return self._screen or None
+
+    def launch_largest(self, x: torch.Tensor, out: torch.Tensor, limit: int, none: int):
+        """The output with the largest logit among the first limit ones for each of the rows x, written to the int64 tensor out
+        (rows, 1); none where the full product has to tell (see screen)"""
+        ext.head_screen(
+            self.blocks, *self._screen, x.reshape(-1, self.in_features).contiguous(), min(limit, self.out_features), 0, 0,
+            ext.HEAD_SCREEN_EXACT, 1.0, None, out, none
+        )
+
