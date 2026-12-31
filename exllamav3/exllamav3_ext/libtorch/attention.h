@@ -153,6 +153,8 @@ struct BC_Attention
     bool qsa = false;
     bool qsa_dsa = false;
     std::shared_ptr<BC_LinearEXL3> qsa_qk_proj;
+    std::shared_ptr<BC_LinearFP16> qsa_qk_proj_fp16;   // in place of qsa_qk_proj: an unquantized projection, over the staged input
+    at::Tensor qsa_qk_t;                               // its transposed copy, made by the first call that uses it (ROCm)
     at::Tensor qsa_q_norm_w;
     at::Tensor qsa_k_norm_w;
     at::Tensor dsa_q_in_norm_w;
@@ -291,7 +293,8 @@ struct BC_Attention
                (g_proj && g_proj->has_lora()) ||
                (g_proj_fp16 && g_proj_fp16->has_lora()) ||
                (rel_proj && rel_proj->has_lora()) ||
-               (qsa_qk_proj && qsa_qk_proj->has_lora());
+               (qsa_qk_proj && qsa_qk_proj->has_lora()) ||
+               (qsa_qk_proj_fp16 && qsa_qk_proj_fp16->has_lora());
     }
 
     BC_Attention
@@ -360,6 +363,7 @@ struct BC_Attention
     void set_qsa
     (
         std::shared_ptr<BC_LinearEXL3> qk_proj,
+        std::shared_ptr<BC_LinearFP16> qk_proj_fp16,
         at::Tensor q_norm_w,
         at::Tensor k_norm_w,
         float norm_eps,

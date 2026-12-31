@@ -199,6 +199,8 @@ void launch_routing_gemv_rows
 }
 #endif
 
+}  // namespace
+
 void routing_gemv
 (
     const at::Tensor& hidden,
@@ -261,6 +263,8 @@ void routing_gemv
         hgemm(hidden, gate, scores);
     }
 }
+
+namespace {
 
 void routing_proj_f32
 (
