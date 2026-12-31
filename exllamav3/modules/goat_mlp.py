@@ -1,10 +1,12 @@
 from __future__ import annotations
 from typing_extensions import override
 import os
+import weakref
 import torch
 from .block_sparse_mlp import BlockSparseMLP
 from .linear import has_runtime_lora, lora_epoch
 from ..ext import exllamav3_ext as ext
+from ..util.memory import host_memory_available
 from ..util.pinned_arena import PinnedArena
 
 """
@@ -26,6 +28,10 @@ _moe_front_enable = os.environ.get("EXL3_GOAT_MOE_FRONT", "1") != "0"
 # Prompt passes in fp16 with a router of their own, where there is a kernel for it (ext.goat_moe_prompt, RDNA3)
 _moe_prompt_enable = os.environ.get("EXL3_GOAT_MOE_PROMPT", "1") != "0"
 
+# Host memory left free if the experts of an expert store are pinned, and threads that read them if they are not
+STORE_HOST_RESERVE = 4 << 30
+STORE_THREADS = 4
+
 
 class GoatSparseMLP(BlockSparseMLP):
 
@@ -37,6 +43,8 @@ class GoatSparseMLP(BlockSparseMLP):
         self.slabs = None
         self.signs = None
         self.arena = None           # holds the slabs if they stay in host memory
+        self.store = None           # ext.GoatExpertStore of the device if only a part of the experts is on it
+        self.store_layer = 0
         self.gates_t = None         # router and shared gate, one row each; made on the first call
         self.types = [config.stc.goat[f"{key}.{k}"][0] for k in ("gate", "up", "down")]
         assert self.types[0] == self.types[1], f"{key}: gate and up have different formats"
@@ -54,7 +62,9 @@ class GoatSparseMLP(BlockSparseMLP):
         get = self.config.stc.get_tensor
         self.signs = [get(f"{self.key}.experts.{n}", self.device) for n in self._names["signs"]]
         layer = int(self.key.split(".layers.")[1].split(".")[0])
-        if layer >= self.config.num_hidden_layers - self.config.infer_params.goat_host_layers:
+        if self.config.infer_params.goat_cache_mb:
+            self._load_store()
+        elif layer >= self.config.num_hidden_layers - self.config.infer_params.goat_host_layers:
             names = [f"{self.key}.experts.{n}" for n in self._names["slabs"]]
             shape = (self.num_experts, -1)
             sizes = [self.config.stc.get_tensor_size(n) for n in names]
@@ -65,9 +75,41 @@ class GoatSparseMLP(BlockSparseMLP):
         else:
             self.slabs = [get(f"{self.key}.experts.{n}", self.device) for n in self._names["slabs"]]
 
+    def _load_store(self):
+        stc, ip = self.config.stc, self.config.infer_params
+        names = [f"{self.key}.experts.{n}" for n in self._names["slabs"]]
+        layers = list(dict.fromkeys(k.rsplit(".", 1)[0] for k in stc.goat))
+        sizes = [[stc.get_tensor_size(f"{k}.experts.{n}") // self.num_experts for n in self._names["slabs"]] for k in layers]
+        stores = self.config.__dict__.setdefault("goat_stores", weakref.WeakValueDictionary())
+        store = stores.get(self.device)
+        if store is None:
+            if ip.goat_cache_pin is None:
+                free = host_memory_available()
+                ip.goat_cache_pin = free is not None and free > sum(map(sum, sizes)) * self.num_experts + STORE_HOST_RESERVE
+            store = ext.GoatExpertStore(self.device.index, self.num_experts, self.num_experts_per_tok, sizes, ip.goat_cache_mb << 20,
+                                        0 if ip.goat_cache_pin else STORE_THREADS)
+            stores[self.device] = store
+        self.store_layer = layers.index(self.key)
+        sizes = sizes[self.store_layer]
+        if ip.goat_cache_pin:
+            self.arena = PinnedArena(self.num_experts * sum(sizes), f"Experts of {self.key}", required = True)
+            source = self.arena.tensor[:self.num_experts * sum(sizes)].view(self.num_experts, -1)
+            for n, t in zip(names, source.split(sizes, dim = 1)):
+                t.copy_(stc.get_tensor(n, "cpu", no_defer = True))
+            store.set_pinned(self.store_layer, source)
+        else:
+            path = stc.tensor_file_map[names[0]]
+            header = stc.file_headers[path]
+            store.set_file(self.store_layer, path, [header["_header_offset"] + header[n]["data_offsets"][0] for n in names])
+        self.store = store
+        self.slabs = []
+
     @override
     def unload(self):
         self.slabs = self.signs = self.gates_t = None
+        if self.store is not None:
+            self.store.clear_source(self.store_layer)
+            self.store = None
         if self.arena is not None:
             self.arena.close()
             self.arena = None
@@ -131,7 +173,7 @@ class GoatSparseMLP(BlockSparseMLP):
         if fused == "goat_moe":
             out = torch.empty(y.shape, dtype = torch.float, device = y.device)
             ext.goat_moe(self.slabs, self.signs, self.types[0], self.types[2], self.shared_experts.bc,
-                         self.gates_t, y.contiguous(), out, self._scratch(n), _moe_front_enable)
+                         self.gates_t, y.contiguous(), out, self._scratch(n), _moe_front_enable, self.store, self.store_layer)
             out = out.view(x.shape)
             return out if out_dtype is None else out.to(out_dtype)
         if fused == "goat_moe_prompt":
@@ -142,18 +184,22 @@ class GoatSparseMLP(BlockSparseMLP):
             for a in range(0, n, step):
                 s = slice(a, min(a + step, n))
                 ext.goat_moe_prompt(self.slabs, self.signs, self.types[0], self.types[2], self.num_experts_per_tok,
-                                    self.gates_t, y[s], shared[s], out[s])
+                                    self.gates_t, y[s], shared[s], out[s], self.store, self.store_layer)
             out = out.view(x.shape)
             return out if out_dtype is None else out.to(out_dtype)
         experts, weights = self.routing_fn(n, self.routing_cfg, y, params)
         shared = self.shared_experts.forward(x, params).float().contiguous().view(n, -1)
         gate = self.shared_gate.forward(x, params).float().contiguous().view(n)
-        y, experts, weights = y.float().contiguous(), experts.int(), weights.float()
+        y, experts, weights = y.float().contiguous(), experts.int().contiguous(), weights.float()
+        slabs = self.slabs
+        if self.store is not None:
+            self.store.routes(self.store_layer, experts)
+            slabs = [self.store.tables(self.store_layer)]
         out = torch.empty_like(y)
         scratch = self._scratch(min(n, MAX_TOKENS_FLOAT))
         for a in range(0, n, MAX_TOKENS_FLOAT):
             s = slice(a, min(a + MAX_TOKENS_FLOAT, n))
-            ext.goat_experts(self.slabs, self.signs, self.types[0], self.types[2],
+            ext.goat_experts(slabs, self.signs, self.types[0], self.types[2],
                              y[s], experts[s], weights[s], shared[s], gate[s], out[s], scratch)
         out = out.view(x.shape)
         return out if out_dtype is None else out.to(out_dtype)

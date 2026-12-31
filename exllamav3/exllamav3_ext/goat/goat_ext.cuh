@@ -2,9 +2,10 @@
 
 #include <ATen/Tensor.h>
 #include "../libtorch/mlp.h"
+#include "expert_store.hpp"
 
 // Routed experts in a Goat format (goat_format.hpp), weighted and summed, plus the gated shared expert.
-// slabs: gate, up, down, each [experts, slab bytes]; signs: su of gate and up, sv of gate, sv of up, su and sv of down.
+// slabs: gate, up, down, each [experts, slab bytes], or one tensor with the address of each (GoatExpertStore::tables); signs: su of gate and up, sv of gate, sv of up, su and sv of down.
 // scratch comes from goat_experts_scratch and may be shared by every layer of a device.
 void goat_experts(
     const std::vector<at::Tensor>& slabs,
@@ -31,7 +32,9 @@ void goat_moe(
     const at::Tensor& x,        // [tokens, hidden] half
     at::Tensor out,             // [tokens, hidden] float
     const std::vector<at::Tensor>& scratch,
-    bool front                  // router and shared expert in one launch where there is a kernel for it
+    bool front,                 // router and shared expert in one launch where there is a kernel for it
+    std::shared_ptr<GoatExpertStore> store = nullptr,   // holds the experts, as its layer `layer`, instead of slabs
+    int64_t layer = 0
 );
 
 bool goat_moe_fits(int64_t tokens, int64_t hidden, int64_t num_experts, int64_t experts_per_token);
@@ -46,7 +49,9 @@ void goat_moe_prompt(
     const at::Tensor& gates,    // as for goat_moe
     const at::Tensor& x,        // [tokens, hidden] half
     const at::Tensor& shared,   // [tokens, hidden] half, before its gate
-    at::Tensor out              // [tokens, hidden] half
+    at::Tensor out,             // [tokens, hidden] half
+    std::shared_ptr<GoatExpertStore> store = nullptr,   // as for goat_moe
+    int64_t layer = 0
 );
 
 bool goat_moe_prompt_fits(int device, int64_t tokens, int64_t hidden, int64_t num_experts, int64_t experts_per_token);

@@ -50,16 +50,29 @@ static moe::I4rExpertArgs expert_args(
     const std::vector<at::Tensor>& slabs, const std::vector<at::Tensor>& signs, uint32_t gate_type, uint32_t down_type,
     int64_t tokens, int64_t hidden, int64_t used, const std::vector<at::Tensor>& scratch)
 {
-    TORCH_CHECK(slabs.size() == 3 && signs.size() == 5 && scratch.size() > 10, "goat experts: wrong number of tensors");
+    TORCH_CHECK((slabs.size() == 3 || slabs.size() == 1) && signs.size() == 5 && scratch.size() > 10, "goat experts: wrong number of tensors");
     TORCH_CHECK(scratch[0].size(0) >= tokens * used, "goat experts: scratch is too small");
-    for (const auto& t : slabs)     // pinned host memory has the same address on the device
-        TORCH_CHECK((t.is_cuda() || t.is_pinned()) && t.is_contiguous(), "goat experts: bad slabs");
     TORCH_CHECK(signs[0].numel() == hidden, "goat experts: bad width");
     moe::I4rExpertArgs a{};
-    a.gate = slabs[0].data_ptr<uint8_t>();
-    a.up = slabs[1].data_ptr<uint8_t>();
-    a.down = slabs[2].data_ptr<uint8_t>();
-    a.n_experts = slabs[0].size(0);
+    for (const auto& t : slabs)     // pinned host memory has the same address on the device
+        TORCH_CHECK((t.is_cuda() || t.is_pinned()) && t.is_contiguous(), "goat experts: bad slabs");
+    if (slabs.size() == 3)
+    {
+        a.gate = slabs[0].data_ptr<uint8_t>();
+        a.up = slabs[1].data_ptr<uint8_t>();
+        a.down = slabs[2].data_ptr<uint8_t>();
+        a.n_experts = slabs[0].size(0);
+    }
+    else
+    {
+        // The address of every expert's slabs, from GoatExpertStore::tables
+        TORCH_CHECK(slabs[0].is_cuda() && slabs[0].dtype() == at::kLong && slabs[0].dim() == 2 && slabs[0].size(0) == 3, "goat experts: bad table");
+        const auto table = reinterpret_cast<const uint8_t* const*>(slabs[0].data_ptr<int64_t>());
+        a.n_experts = slabs[0].size(1);
+        a.gate_table = table;
+        a.up_table = table + a.n_experts;
+        a.down_table = table + 2 * a.n_experts;
+    }
     a.su_experts = half_ptr(signs[0]);
     a.sv_gate = half_ptr(signs[1]);
     a.sv_up = half_ptr(signs[2]);
@@ -129,7 +142,7 @@ bool goat_moe_fits(int64_t tokens, int64_t hidden, int64_t num_experts, int64_t 
 void goat_moe(
     const std::vector<at::Tensor>& slabs, const std::vector<at::Tensor>& signs, uint32_t gate_type, uint32_t down_type,
     std::shared_ptr<BC_GatedMLP> shared_expert, const at::Tensor& gates, const at::Tensor& x, at::Tensor out,
-    const std::vector<at::Tensor>& scratch, bool front)
+    const std::vector<at::Tensor>& scratch, bool front, std::shared_ptr<GoatExpertStore> store, int64_t layer)
 {
     py::gil_scoped_release release;
     const int64_t n = x.size(0), hidden = x.size(1), experts = gates.size(0) - 1;
@@ -140,7 +153,6 @@ void goat_moe(
     check(out, at::kFloat, n * hidden, "out");
 
     const c10::cuda::CUDAGuard guard(x.device());
-    auto a = expert_args(slabs, signs, gate_type, down_type, n, hidden, used, scratch);
     at::Tensor logits = scratch[11].narrow(0, 0, n), ids = scratch[12].narrow(0, 0, n), weights = scratch[13].narrow(0, 0, n);
     at::Tensor shared = scratch[14].narrow(0, 0, n).unsqueeze(0);
 #if defined(USE_ROCM)
@@ -154,8 +166,11 @@ void goat_moe(
 #endif
     if (!front) {
         routing_std_fused(x, gates, logits, ids, weights, (int) experts);
+        if (store) store->routes(layer, ids, logits);
         shared_expert->run_bszN(x.unsqueeze(0), shared, false);
     }
+    else if (store) store->routes(layer, ids, logits);
+    auto a = expert_args(store ? std::vector<at::Tensor>{store->tables(layer)} : slabs, signs, gate_type, down_type, n, hidden, used, scratch);
     a.x_half = half_ptr(x);
     a.x_half_stride = hidden;
     a.ids = ids.data_ptr<int32_t>();
@@ -178,13 +193,14 @@ bool goat_moe_prompt_fits(int device, int64_t tokens, int64_t hidden, int64_t nu
 
 void goat_moe_prompt(
     const std::vector<at::Tensor>& slabs, const std::vector<at::Tensor>& signs, uint32_t gate_type, uint32_t down_type,
-    int64_t experts_per_token, const at::Tensor& gates, const at::Tensor& x, const at::Tensor& shared, at::Tensor out)
+    int64_t experts_per_token, const at::Tensor& gates, const at::Tensor& x, const at::Tensor& shared, at::Tensor out,
+    std::shared_ptr<GoatExpertStore> store, int64_t layer)
 {
 #if defined(USE_ROCM)
     py::gil_scoped_release release;
     const int64_t n = x.size(0), hidden = x.size(1), used = experts_per_token, slots = n * used;
-    TORCH_CHECK(slabs.size() == 3 && signs.size() == 5, "goat_moe_prompt: wrong number of tensors");
-    const int64_t experts = slabs[0].size(0), intermediate = signs[1].numel();
+    TORCH_CHECK((store || slabs.size() == 3) && signs.size() == 5, "goat_moe_prompt: wrong number of tensors");
+    const int64_t experts = store ? store->experts() : slabs[0].size(0), intermediate = signs[1].numel();
     TORCH_CHECK(goat_moe_prompt_fits(x.device().index(), n, hidden, experts, used), "goat_moe_prompt: unsupported shape");
     check(x, at::kHalf, n * hidden, "x");
     check(gates, at::kHalf, (experts + 1) * hidden, "gates");
@@ -197,6 +213,7 @@ void goat_moe_prompt(
     };
     const at::Tensor ids = make({n, used}, at::kInt), weights = make({n, used}, at::kFloat), shared_gate = make({n}, at::kFloat);
     routing_prompt(x, gates, ids, weights, shared_gate);
+    if (store) store->routes(layer, ids, c10::nullopt);
     // Prompt passes use neither the counters nor the up part; the slots' outputs are half
     const at::Tensor none = make({0}, at::kInt), zero = make({0}, at::kFloat);
     const std::vector<at::Tensor> scratch = {
@@ -204,7 +221,7 @@ void goat_moe_prompt(
         make({experts + 1}, at::kInt), make({experts}, at::kInt), make({slots}, at::kInt),
         make({moe::I4rPromptItems(slots, experts), 2}, at::kInt), make({1}, at::kInt), make({n, hidden}, at::kHalf),
     };
-    auto a = expert_args(slabs, signs, gate_type, down_type, n, hidden, used, scratch);
+    auto a = expert_args(store ? std::vector<at::Tensor>{store->tables(layer)} : slabs, signs, gate_type, down_type, n, hidden, used, scratch);
     a.x_half = half_ptr(x);
     a.x_half_stride = hidden;
     a.ids = ids.data_ptr<int32_t>();
