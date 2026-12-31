@@ -5,6 +5,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "../hc_lanes.cuh"
 #include "expert_formats.cuh"
 
 // After the published i4r expert decode specification,
@@ -36,36 +37,15 @@ __device__ __forceinline__ float Sigmoid(float x) {
   return 1.0f / (1.0f + __expf(-x));
 }
 
-// Lane i receives lane (i ^ offset)'s value, as __shfl_xor(v, offset, 32)
-// does: on gfx1150 and gfx1151 a DPP row_xmask (offsets below 16) or
-// v_permlanex16 (16) instead of an LDS round trip (ds_bpermute), as
-// kernels_common.hip.hpp's XorLane, which this file cannot include (its
-// v16h and kThreads differ from this file's). Only the transport differs:
-// results are bitwise the same. Every lane must be active and the offset a
-// compile-time constant after unrolling.
+// hc_xor for loops over offsets. They have to be unrolled: the offset picks the instruction.
 __device__ __forceinline__ float XorLane(float v, int offset) {
-#if defined(__gfx1150__) || defined(__gfx1151__)
-  const int i = __builtin_bit_cast(int, v);
   switch (offset) {
-    case 1:
-      return __builtin_bit_cast(
-          float, __builtin_amdgcn_update_dpp(0, i, 0x161, 0xF, 0xF, false));
-    case 2:
-      return __builtin_bit_cast(
-          float, __builtin_amdgcn_update_dpp(0, i, 0x162, 0xF, 0xF, false));
-    case 4:
-      return __builtin_bit_cast(
-          float, __builtin_amdgcn_update_dpp(0, i, 0x164, 0xF, 0xF, false));
-    case 8:
-      return __builtin_bit_cast(
-          float, __builtin_amdgcn_update_dpp(0, i, 0x168, 0xF, 0xF, false));
-    case 16:
-      return __builtin_bit_cast(
-          float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98,
-                                              false, false));
+    case 1: return hc_xor<1>(v);
+    case 2: return hc_xor<2>(v);
+    case 4: return hc_xor<4>(v);
+    case 8: return hc_xor<8>(v);
+    default: return hc_xor<16>(v);
   }
-#endif
-  return ShuffleXor(v, offset);
 }
 
 // Orthonormal 128-point Walsh-Hadamard transform over one wave: lane l holds
