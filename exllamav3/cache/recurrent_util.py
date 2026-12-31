@@ -67,6 +67,14 @@ def prepare_for_recurrence(input_ids: torch.Tensor, params: dict, model) -> torc
         # recurrent_spec_step: a speculative pass fed one token at a time; step 0 starts from the
         # base row like any speculative pass, later steps continue in place on the scratch row
         step = params.get("recurrent_spec_step") if history else None
+        # A pass of a few rows of one sequence may leave its tokens to later passes (GDNState.defer). Any other needs settled states
+        params["recurrent_step"] = None
+        if input_ids is not None and len(rs) == 1 and step is None and hasattr(rs[0], "defer"):
+            params["recurrent_step"] = rs[0].defer(input_ids.shape[-1])
+        if params["recurrent_step"] is None:
+            for r in rs:
+                if hasattr(r, "settle"):
+                    r.settle()
         slots = tuple(r.slot for r in rs)
         params["recurrent_slots"] = _get_slot_tensor(slots)
         base = tuple(2 * r.slot + getattr(r, "parity", 0) for r in rs)
@@ -88,6 +96,9 @@ def advance_recurrent_states(input_ids: torch.Tensor, params: dict, model):
         bsz, seqlen = input_ids.shape
         assert len(rs) == bsz
         step = params.get("recurrent_spec_step") if history else None
+        deferred = params.get("recurrent_step")
+        if deferred is not None:
+            rs[0].advance_deferred(seqlen, deferred[-1])
         for i, r in enumerate(rs):
             r.position += seqlen
             if step is not None:
