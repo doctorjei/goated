@@ -64,12 +64,13 @@ class InferParams:
         # Goat experts (modules/goat_mlp.py): keep those of the last N layers in pinned host memory, where the GPU
         # reads them over the bus. Set before loading the model
         self.goat_host_layers = int(os.environ.get("EXL3_GOAT_HOST_LAYERS", 0))
-        # Goat experts: keep all of them in host memory and only this many MiB of them on each device, the ones in use
+        # Goat experts: this many MiB of them on each device, the ones in use, and the others in host memory
         # (goat/expert_store.hpp); 0 keeps every expert on the device. Set before loading the model
         self.goat_cache_mb = int(os.environ.get("EXL3_GOAT_CACHE_MB", 0))
-        # Pin those in host memory (1), read them through the OS file cache (0), or pin them if there is room (unset)
-        pin = os.environ.get("EXL3_GOAT_CACHE_PIN")
-        self.goat_cache_pin = None if pin is None else pin != "0"
+        # Pinned host memory for them, in MiB; unset takes what they need or is available. Those that fit in neither are read
+        # from the file whenever they are used
+        host = os.environ.get("EXL3_GOAT_HOST_MB")
+        self.goat_host_mb = None if host is None else int(host)
         # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then MoeCpuTuning
         # (see moe_cpu_host.MoeCpuTuning)
         self.moe_cpu_threads = None

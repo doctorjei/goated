@@ -28,8 +28,8 @@ _moe_front_enable = os.environ.get("EXL3_GOAT_MOE_FRONT", "1") != "0"
 # Prompt passes in fp16 with a router of their own, where there is a kernel for it (ext.goat_moe_prompt, RDNA3)
 _moe_prompt_enable = os.environ.get("EXL3_GOAT_MOE_PROMPT", "1") != "0"
 
-# Host memory left free if the experts of an expert store are pinned, and threads that read them if they are not
-STORE_HOST_RESERVE = 4 << 30
+# Host memory that an expert store leaves available, and its threads that read files
+STORE_HOST_RESERVE = 3 << 30
 STORE_THREADS = 4
 
 
@@ -45,6 +45,7 @@ class GoatSparseMLP(BlockSparseMLP):
         self.arena = None           # holds the slabs if they stay in host memory
         self.store = None           # ext.GoatExpertStore of the device if only a part of the experts is on it
         self.store_layer = 0
+        self.store_arena = None     # its host memory, shared by the layers
         self.gates_t = None         # router and shared gate, one row each; made on the first call
         self.types = [config.stc.goat[f"{key}.{k}"][0] for k in ("gate", "up", "down")]
         assert self.types[0] == self.types[1], f"{key}: gate and up have different formats"
@@ -81,35 +82,31 @@ class GoatSparseMLP(BlockSparseMLP):
         layers = list(dict.fromkeys(k.rsplit(".", 1)[0] for k in stc.goat))
         sizes = [[stc.get_tensor_size(f"{k}.experts.{n}") // self.num_experts for n in self._names["slabs"]] for k in layers]
         stores = self.config.__dict__.setdefault("goat_stores", weakref.WeakValueDictionary())
-        store = stores.get(self.device)
-        if store is None:
-            if ip.goat_cache_pin is None:
-                free = host_memory_available()
-                ip.goat_cache_pin = free is not None and free > sum(map(sum, sizes)) * self.num_experts + STORE_HOST_RESERVE
-            store = ext.GoatExpertStore(self.device.index, self.num_experts, self.num_experts_per_tok, sizes, ip.goat_cache_mb << 20,
-                                        0 if ip.goat_cache_pin else STORE_THREADS)
-            stores[self.device] = store
+        arenas = self.config.__dict__.setdefault("goat_arenas", weakref.WeakValueDictionary())
+        if self.device not in stores:
+            slot = max(map(sum, sizes))
+            want = len(layers) * self.num_experts
+            if ip.goat_host_mb is not None:
+                want = min(want, (ip.goat_host_mb << 20) // slot)
+            elif (free := host_memory_available()) is not None:
+                want = min(want, max(0, free - STORE_HOST_RESERVE) // slot)
+            self.store_arena = PinnedArena(want * slot, "Goat experts", required = True)
+            self.store = ext.GoatExpertStore(self.device.index, self.num_experts, self.num_experts_per_tok, sizes, ip.goat_cache_mb << 20,
+                                             self.store_arena.tensor[:want * slot].view(want, slot), STORE_THREADS)
+            stores[self.device], arenas[self.device] = self.store, self.store_arena
+        self.store, self.store_arena = stores[self.device], arenas[self.device]
         self.store_layer = layers.index(self.key)
-        sizes = sizes[self.store_layer]
-        if ip.goat_cache_pin:
-            self.arena = PinnedArena(self.num_experts * sum(sizes), f"Experts of {self.key}", required = True)
-            source = self.arena.tensor[:self.num_experts * sum(sizes)].view(self.num_experts, -1)
-            for n, t in zip(names, source.split(sizes, dim = 1)):
-                t.copy_(stc.get_tensor(n, "cpu", no_defer = True))
-            store.set_pinned(self.store_layer, source)
-        else:
-            path = stc.tensor_file_map[names[0]]
-            header = stc.file_headers[path]
-            store.set_file(self.store_layer, path, [header["_header_offset"] + header[n]["data_offsets"][0] for n in names])
-        self.store = store
+        path = stc.tensor_file_map[names[0]]
+        header = stc.file_headers[path]
+        self.store.load(self.store_layer, path, [header["_header_offset"] + header[n]["data_offsets"][0] for n in names])
         self.slabs = []
 
     @override
     def unload(self):
         self.slabs = self.signs = self.gates_t = None
         if self.store is not None:
-            self.store.clear_source(self.store_layer)
-            self.store = None
+            self.store.unload(self.store_layer)
+            self.store = self.store_arena = None
         if self.arena is not None:
             self.arena.close()
             self.arena = None

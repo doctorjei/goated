@@ -385,11 +385,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("shared_expert"), py::arg("gates"),
           py::arg("x"), py::arg("out"), py::arg("scratch"), py::arg("front"), py::arg("store") = nullptr, py::arg("layer") = 0);
     py::class_<GoatExpertStore, std::shared_ptr<GoatExpertStore>>(m, "GoatExpertStore")
-        .def(py::init<int, int64_t, int64_t, std::vector<std::vector<int64_t>>, int64_t, int>(),
-             py::arg("device"), py::arg("experts"), py::arg("experts_per_token"), py::arg("slab_bytes"), py::arg("cache_bytes"), py::arg("threads"))
-        .def("set_pinned", &GoatExpertStore::set_pinned, py::arg("layer"), py::arg("source"))
-        .def("set_file", &GoatExpertStore::set_file, py::arg("layer"), py::arg("path"), py::arg("offsets"))
-        .def("clear_source", &GoatExpertStore::clear_source, py::arg("layer"))
+        .def(py::init<int, int64_t, int64_t, std::vector<std::vector<int64_t>>, int64_t, at::Tensor, int>(),
+             py::arg("device"), py::arg("experts"), py::arg("experts_per_token"), py::arg("slab_bytes"), py::arg("cache_bytes"), py::arg("host"), py::arg("threads"))
+        .def("load", &GoatExpertStore::load, py::arg("layer"), py::arg("path"), py::arg("offsets"), py::call_guard<py::gil_scoped_release>())
+        .def("unload", &GoatExpertStore::unload, py::arg("layer"), py::call_guard<py::gil_scoped_release>())
         .def("routes", &GoatExpertStore::routes, py::arg("layer"), py::arg("ids"), py::arg("logits") = c10::nullopt, py::call_guard<py::gil_scoped_release>())
         .def("tables", &GoatExpertStore::tables, py::arg("layer"), py::call_guard<py::gil_scoped_release>())
         .def("stats", &GoatExpertStore::stats)

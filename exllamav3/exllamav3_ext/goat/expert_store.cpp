@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #if defined(_WIN32)
 #define NOMINMAX
 #include <windows.h>
@@ -34,6 +35,7 @@ constexpr int64_t SWEEP_ROWS = 1024;
 constexpr size_t VICTIMS = 128;
 constexpr uint64_t VICTIMS_TICKS = 512;
 constexpr int LANE_BUFFERS = 3;
+constexpr size_t SPARES = 32;
 
 void ok(cudaError_t e, const char* what)
 {
@@ -69,6 +71,14 @@ void close_file(std::intptr_t file)
 #endif
 }
 
+// Start reading a range, so that the drive has more to do at a time than there are threads
+void read_soon(std::intptr_t file, int64_t bytes, int64_t offset)
+{
+#if defined(__linux__)
+    posix_fadvise((int) file, (off_t) offset, (off_t) bytes, POSIX_FADV_WILLNEED);
+#endif
+}
+
 bool read_file(std::intptr_t file, uint8_t* dst, int64_t bytes, int64_t offset)
 {
     while (bytes > 0)
@@ -98,12 +108,13 @@ struct GoatExpertStore::Lane
     at::Tensor buffers;
     cudaStream_t stream = nullptr;
     cudaEvent_t events[LANE_BUFFERS] = {}, last = nullptr;
-    int next = 0;
+    cudaEvent_t host_events[2] = {}, last_host = nullptr;   // of copies from host_, which need no buffer
+    int next = 0, next_host = 0;
 };
 
 GoatExpertStore::GoatExpertStore(
     int device, int64_t experts, int64_t experts_per_token, std::vector<std::vector<int64_t>> slab_bytes, int64_t cache_bytes,
-    int threads)
+    at::Tensor host, int threads)
     : device_(device), experts_(experts), used_(experts_per_token), layers_((int64_t) slab_bytes.size()), slab_bytes_(std::move(slab_bytes))
 {
     TORCH_CHECK(experts_ > 0 && used_ > 0 && used_ <= experts_ && layers_ > 0, "goat expert store: bad shape");
@@ -123,7 +134,21 @@ GoatExpertStore::GoatExpertStore(
     table_host_ = at::zeros({layers_, 3, experts_}, at::TensorOptions().dtype(at::kLong)).pin_memory();
     entries_.resize(layers_ * experts_);
     slots_.resize(slots);
-    for (int64_t i = slots; i-- > 0;) free_.push_back((int32_t) i);
+    for (int64_t i = 0; i < slots; ++i) free_.push_back((int32_t) i);
+    slot_swap_.resize(slots);
+    if (host.defined() && host.numel())
+    {
+        TORCH_CHECK(host.device().is_cpu() && host.is_pinned() && host.is_contiguous() && host.dtype() == at::kByte && host.dim() == 2
+                    && host.size(1) == slot_bytes_, "goat expert store: bad host memory");
+        host_ = std::move(host);
+        const int64_t n = host_.size(0);
+        host_owner_.assign(n, NONE);
+        host_swap_.resize(n);
+        in_doubles_.resize(n);
+        for (int64_t i = n; i-- > 0;) free_host_.push_back((int32_t) i);
+        // With all of them in either place nothing ever goes out
+        if (std::max(n, slots) < layers_ * experts_) spares_ = std::min<size_t>(SPARES, slots / 8);
+    }
     clock_.resize(layers_);
     sources_.resize(layers_);
     counts_.resize(experts_);
@@ -131,13 +156,18 @@ GoatExpertStore::GoatExpertStore(
     resident_.resize(experts_);
     ahead_row_.resize(experts_);
     ok(cudaEventCreateWithFlags(&routes_ready_, cudaEventDisableTiming), "cudaEventCreate");
+    for (auto& e : out_done_) ok(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+    ok(cudaStreamCreateWithFlags(&out_, cudaStreamNonBlocking), "cudaStreamCreate");
     for (int i = 0; i <= std::max(threads, 0); ++i)
     {
         auto lane = std::make_unique<Lane>();
         ok(cudaStreamCreateWithFlags(&lane->stream, cudaStreamNonBlocking), "cudaStreamCreate");
         for (auto& e : lane->events) ok(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+        for (auto& e : lane->host_events) ok(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+        lane->buffers = at::empty({LANE_BUFFERS, slot_bytes_}, at::TensorOptions().dtype(at::kByte).pinned_memory(true));
         lanes_.push_back(std::move(lane));
     }
+    for (size_t i = 1; i < lanes_.size(); ++i) readers_.emplace_back([this, i] { reader(*lanes_[i]); });
 }
 
 GoatExpertStore::~GoatExpertStore()
@@ -157,23 +187,20 @@ GoatExpertStore::~GoatExpertStore()
     for (auto& lane : lanes_)
     {
         for (auto& e : lane->events) cudaEventDestroy(e);
+        for (auto& e : lane->host_events) cudaEventDestroy(e);
         cudaStreamDestroy(lane->stream);
     }
     cudaEventDestroy(routes_ready_);
+    for (auto& e : out_done_) cudaEventDestroy(e);
+    cudaStreamDestroy(out_);
     cudaSetDevice(previous);
     for (auto& f : files_) close_file(f.second);
 }
 
-void GoatExpertStore::set_pinned(int64_t layer, at::Tensor source)
+void GoatExpertStore::load(int64_t layer, const std::string& path, std::vector<int64_t> offsets)
 {
-    TORCH_CHECK(source.device().is_cpu() && source.is_pinned() && source.is_contiguous() && source.dtype() == at::kByte
-                && source.numel() == experts_ * expert_bytes_.at(layer), "goat expert store: bad source");
-    sources_.at(layer) = Source{std::move(source)};
-}
-
-void GoatExpertStore::set_file(int64_t layer, const std::string& path, std::vector<int64_t> offsets)
-{
-    TORCH_CHECK(offsets.size() == 3, "goat expert store: three offsets expected");
+    TORCH_CHECK(layer >= 0 && layer < layers_ && offsets.size() == 3, "goat expert store: bad layer or offsets");
+    unload(layer);
     const c10::cuda::CUDAGuard guard(at::Device(at::kCUDA, device_));
     if (!files_.count(path))
     {
@@ -181,26 +208,170 @@ void GoatExpertStore::set_file(int64_t layer, const std::string& path, std::vect
         TORCH_CHECK(f != -1, "goat expert store: cannot open ", path);
         files_[path] = f;
     }
-    sources_.at(layer) = Source{{}, files_[path], std::move(offsets)};
-    if (!lanes_[0]->buffers.defined())
-        for (size_t i = 0; i < lanes_.size(); ++i)
+    sources_[layer] = Source{files_[path], std::move(offsets)};
+    const auto share = [&](int64_t total) { return total * (layer + 1) / layers_ - total * layer / layers_; };
+    const int64_t host = std::min({experts_, host_.defined() ? share(host_.size(0)) : 0, (int64_t) free_host_.size()});
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_.size() - (int64_t) spares_);
+    const int64_t slots = std::min({experts_ - host, share((int64_t) (slots_.size() - spares_)), room});
+    auto job = std::make_shared<Job>();
+    job->layer = layer;
+    for (int64_t e = 0; e < host + slots; ++e)
+    {
+        Entry& x = entry(layer, e);
+        if (e < host)
         {
-            lanes_[i]->buffers = at::empty({LANE_BUFFERS, slot_bytes_}, at::TensorOptions().dtype(at::kByte).pinned_memory(true));
-            if (i) readers_.emplace_back([this, i] { reader(*lanes_[i]); });
+            x.host = free_host_.back();
+            free_host_.pop_back();
+            host_owner_[x.host] = layer * experts_ + e;
+            for (int p = 0; p < 3; ++p) job->copies.push_back({(int32_t) e, host_data(x.host), true, p});
         }
+        else
+        {
+            x.slot = free_.front();
+            free_.pop_front();
+            slots_[x.slot] = Slot{(int32_t) layer, (int32_t) e};
+            for (int p = 0; p < 3; ++p) job->copies.push_back({(int32_t) e, slot_data(x.slot), false, p});
+        }
+    }
+    if (job->copies.empty()) return;
+    publish(job);
+    wait(job);
 }
 
-void GoatExpertStore::clear_source(int64_t layer)
+void GoatExpertStore::unload(int64_t layer)
 {
-    if (ahead_ && ahead_->layer == layer)
+    if (sources_.at(layer).file == -1) return;
+    const c10::cuda::CUDAGuard guard(at::Device(at::kCUDA, device_));
+    if (ahead_) wait(ahead_);
+    ahead_ = nullptr;
+    ok(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    for (int64_t e = 0; e < experts_; ++e)
     {
-        const c10::cuda::CUDAGuard guard(at::Device(at::kCUDA, device_));
-        wait(ahead_);
-        ahead_ = nullptr;
+        Entry& x = entry(layer, e);
+        if (x.slot != NONE)
+        {
+            slots_[x.slot] = Slot{};
+            free_.push_back(x.slot);
+        }
+        if (x.host != NONE)
+        {
+            host_owner_[x.host] = NONE;
+            free_host_.push_back(x.host);
+        }
+        x = Entry{};
     }
-    ok(cudaStreamSynchronize(lanes_[0]->stream), "cudaStreamSynchronize");
-    sources_.at(layer) = Source{};
+    victims_.clear();
+    host_victims_.clear();
+    next_victim_ = next_host_victim_ = 0;
+    clock_[layer] = 0;
+    sources_[layer] = Source{};
 }
+
+// An expert leaves its slot, which nothing reads any more. If it is not in host memory it goes there, in place of one with a slot
+void GoatExpertStore::drop(int64_t layer, int64_t e)
+{
+    Entry& x = entry(layer, e);
+    const int32_t slot = x.slot;
+    const double score = keep(layer, e);
+    x.slot = NONE;
+    slots_[slot] = Slot{};
+    if (x.host != NONE || !host_.defined()) return;
+    int32_t h = NONE;
+    if (!free_host_.empty())
+    {
+        h = free_host_.back();
+        free_host_.pop_back();
+    }
+    while (h == NONE && !doubles_.empty())
+    {
+        const int32_t d = doubles_.front();
+        doubles_.pop_front();
+        in_doubles_[d] = false;
+        if (host_owner_[d] == NONE) continue;
+        Entry& owner = entries_[host_owner_[d]];
+        if (owner.host != d || owner.slot == NONE) continue;
+        owner.host = NONE;
+        h = d;
+    }
+    if (h == NONE) h = evict_host(score);
+    if (h == NONE) return;      // it has to be read again
+    // Copies out of h may be on their way. The one into the slot is over: experts of this pass are not dropped
+    if (lanes_[0]->last_host) ok(cudaStreamWaitEvent(out_, lanes_[0]->last_host, 0), "cudaStreamWaitEvent");
+    ok(cudaMemcpyAsync(host_data(h), slot_data(slot), expert_bytes_[layer], cudaMemcpyDeviceToHost, out_), "cudaMemcpyAsync");
+    out_open_ = true;
+    x.host = h;
+    host_owner_[h] = layer * experts_ + e;
+    slot_swap_[slot] = host_swap_[h] = swaps_;
+    bytes_out_ += (double) expert_bytes_[layer];
+}
+
+// With no room for all experts: the host memory of the one that deserves it least, if that is less than `score`. It has to be read again
+int32_t GoatExpertStore::evict_host(double score)
+{
+    const auto lower = [](const Victim& a, const Victim& b) { return a.score < b.score; };
+    for (bool rebuilt = false;; rebuilt = true)
+    {
+        if (rebuilt || host_victims_built_ == 0 || tick_ - host_victims_built_ >= VICTIMS_TICKS)
+        {
+            host_victims_.clear();
+            next_host_victim_ = 0;
+            host_victims_built_ = tick_;
+            for (size_t h = 0; h < host_owner_.size(); ++h)
+            {
+                if (host_owner_[h] == NONE) continue;
+                const Entry& o = entries_[host_owner_[h]];
+                const int32_t l = (int32_t) (host_owner_[h] / experts_), e = (int32_t) (host_owner_[h] % experts_);
+                // Those of this pass may be waiting for their copy
+                if (o.host == (int32_t) h && o.slot == NONE && o.last != tick_) host_victims_.push_back({keep(l, e), (int32_t) h, l, e, o.last});
+            }
+            const size_t n = std::min(VICTIMS, host_victims_.size());
+            std::partial_sort(host_victims_.begin(), host_victims_.begin() + n, host_victims_.end(), lower);
+            host_victims_.resize(n);
+            rebuilt = true;
+        }
+        while (next_host_victim_ < host_victims_.size())
+        {
+            const Victim& v = host_victims_[next_host_victim_];
+            Entry& o = entry(v.layer, v.expert);
+            if (o.host != v.slot || o.slot != NONE || o.last != v.last)
+            {
+                ++next_host_victim_;
+                continue;
+            }
+            if (v.score >= score) return NONE;
+            ++next_host_victim_;
+            o.host = NONE;
+            return v.slot;
+        }
+        if (rebuilt) return NONE;
+    }
+}
+
+void GoatExpertStore::add_double(int32_t host)
+{
+    if (host == NONE || !spares_ || in_doubles_[host]) return;
+    in_doubles_[host] = true;
+    doubles_.push_back(host);
+}
+
+void GoatExpertStore::close_swaps()
+{
+    if (!out_open_) return;
+    ok(cudaEventRecord(out_done_[swaps_++ % OUT_EVENTS], out_), "cudaEventRecord");
+    out_open_ = false;
+}
+
+// Have a stream wait for the experts on their way out before it uses a slot or host memory that batch `swap` was the last to touch
+void GoatExpertStore::order_after_swaps(cudaStream_t stream, uint64_t swap, uint64_t& seen)
+{
+    if (swap <= seen) return;
+    if (swap == swaps_) close_swaps();
+    // The event of an old batch may be that of a later one by now, which comes after it
+    ok(cudaStreamWaitEvent(stream, out_done_[swap % OUT_EVENTS], 0), "cudaStreamWaitEvent");
+    seen = swap;
+}
+
+uint8_t* GoatExpertStore::host_data(int32_t host) const { return host_.data_ptr<uint8_t>() + host * slot_bytes_; }
 
 uint8_t* GoatExpertStore::slot_data(int32_t slot) const { return cache_.data_ptr<uint8_t>() + slot * slot_bytes_; }
 
@@ -251,13 +422,13 @@ int32_t GoatExpertStore::evict(int64_t layer)
         while (next_victim_ < victims_.size())
         {
             const Victim& v = victims_[next_victim_++];
-            Slot& s = slots_[v.slot];
+            const Slot s = slots_[v.slot];
             // Taken over or used since the list was made, or read by this pass
             if (s.layer != v.layer || s.expert != v.expert || entry(s.layer, s.expert).last != v.last
                 || (s.layer == layer && resident_[s.expert])) continue;
-            entry(s.layer, s.expert).slot = NONE;
-            s = Slot{};
-            return v.slot;
+            const int32_t slot = v.slot;
+            drop(s.layer, s.expert);
+            return slot;
         }
         if (rebuilt == 2) return NONE;
         if (rebuilt == 1)
@@ -271,10 +442,10 @@ int32_t GoatExpertStore::evict(int64_t layer)
 
 int32_t GoatExpertStore::acquire(int64_t layer, bool allow_evict)
 {
-    if (!free_.empty())
+    if (free_.size() > (allow_evict ? 0 : spares_))
     {
-        const int32_t s = free_.back();
-        free_.pop_back();
+        const int32_t s = free_.front();
+        free_.pop_front();
         return s;
     }
     return allow_evict ? evict(layer) : NONE;
@@ -305,19 +476,19 @@ void GoatExpertStore::drain(Job& job, Lane& lane)
         if (i >= job.copies.size()) return;
         const Copy& c = job.copies[i];
         const int b = lane.next;
-        uint8_t* buffer = lane.buffers.data_ptr<uint8_t>() + b * slot_bytes_;
-        bool good = !job.failed && cudaEventSynchronize(lane.events[b]) == cudaSuccess;
-        int64_t at = 0;
-        for (int p = 0; p < 3 && good; at += slabs[p++])
-            good = read_file(source.file, buffer + at, slabs[p], source.offsets[p] + c.expert * slabs[p]);
-        good = good && cudaMemcpyAsync(c.dst, buffer, at, cudaMemcpyHostToDevice, lane.stream) == cudaSuccess
-            && cudaEventRecord(lane.events[b], lane.stream) == cudaSuccess;
-        if (good)
+        const int64_t bytes = slabs[c.slab], at = std::accumulate(slabs.begin(), slabs.begin() + c.slab, (int64_t) 0);
+        uint8_t* buffer = c.to_host ? c.dst + at : lane.buffers.data_ptr<uint8_t>() + b * slot_bytes_;
+        bool good = !job.failed && (c.to_host || cudaEventSynchronize(lane.events[b]) == cudaSuccess);
+        good = good && read_file(source.file, buffer, bytes, source.offsets[c.slab] + c.expert * bytes);
+        if (!c.to_host)
+            good = good && cudaMemcpyAsync(c.dst + at, buffer, bytes, cudaMemcpyHostToDevice, lane.stream) == cudaSuccess
+                && cudaEventRecord(lane.events[b], lane.stream) == cudaSuccess;
+        if (good && !c.to_host)
         {
             lane.last = lane.events[b];
             lane.next = (b + 1) % LANE_BUFFERS;
         }
-        else job.failed = true;
+        if (!good) job.failed = true;
         if (job.done.fetch_add(1) + 1 == job.copies.size())
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -344,36 +515,56 @@ void GoatExpertStore::reader(Lane& lane)
     }
 }
 
-std::shared_ptr<GoatExpertStore::Job> GoatExpertStore::start(int64_t layer, std::vector<Copy> copies)
+void GoatExpertStore::publish(const std::shared_ptr<Job>& job)
 {
-    auto job = std::make_shared<Job>();
-    job->layer = layer;
-    job->copies = std::move(copies);
-    bytes_ += (double) job->copies.size() * expert_bytes_[layer];
-    const Source& source = sources_[layer];
-    if (source.pinned.defined())
+    const Source& source = sources_[job->layer];
+    for (const Copy& c : job->copies)
     {
-        // Neighbours on both sides go in one copy
-        Lane& lane = *lanes_[0];
-        const int64_t n = expert_bytes_[layer];
-        const uint8_t* base = source.pinned.data_ptr<uint8_t>();
-        const auto& c = job->copies;
-        for (size_t i = 0, j; i < c.size(); i = j)
-        {
-            for (j = i + 1; j < c.size() && n == slot_bytes_ && c[j].expert == c[j - 1].expert + 1 && c[j].dst == c[j - 1].dst + n;) ++j;
-            ok(cudaMemcpyAsync(c[i].dst, base + c[i].expert * n, (j - i) * n, cudaMemcpyHostToDevice, lane.stream), "cudaMemcpyAsync");
-        }
-        lane.next = (lane.next + 1) % LANE_BUFFERS;
-        lane.last = lane.events[lane.next];
-        ok(cudaEventRecord(lane.last, lane.stream), "cudaEventRecord");
-        job->done = job->next = c.size();
-        return job;
+        const int64_t n = slab_bytes_[job->layer][c.slab];
+        read_soon(source.file, n, source.offsets[c.slab] + c.expert * n);
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         current_ = job;
     }
     work_.notify_all();
+}
+
+// Copies of a layer's experts to the device: queues those from host memory, and leaves the others to the readers
+std::shared_ptr<GoatExpertStore::Job> GoatExpertStore::start(int64_t layer, const std::vector<Copy>& copies)
+{
+    auto job = std::make_shared<Job>();
+    job->layer = layer;
+    const int64_t n = expert_bytes_[layer];
+    uint64_t swap = 0;
+    for (const Copy& c : copies)
+    {
+        const Entry& x = entry(layer, c.expert);
+        if (x.slot != NONE) swap = std::max(swap, slot_swap_[x.slot]);
+        if (x.host != NONE) swap = std::max(swap, host_swap_[x.host]);
+        else for (int p = 0; p < 3; ++p) job->copies.push_back({c.expert, c.dst, false, p});
+    }
+    uint64_t seen = lanes_seen_;
+    for (auto& lane : lanes_)
+    {
+        seen = lanes_seen_;
+        order_after_swaps(lane->stream, swap, seen);
+    }
+    lanes_seen_ = seen;
+    if (job->copies.size() < 3 * copies.size())
+    {
+        Lane& lane = *lanes_[0];
+        for (const Copy& c : copies)
+        {
+            const int32_t h = entry(layer, c.expert).host;
+            if (h != NONE) ok(cudaMemcpyAsync(c.dst, host_data(h), n, cudaMemcpyHostToDevice, lane.stream), "cudaMemcpyAsync");
+        }
+        lane.last = lane.last_host = lane.host_events[lane.next_host ^= 1];
+        ok(cudaEventRecord(lane.last, lane.stream), "cudaEventRecord");
+    }
+    bytes_ += (double) copies.size() * n;
+    bytes_read_ += (double) job->copies.size() / 3 * n;
+    if (!job->copies.empty()) publish(job);
     return job;
 }
 
@@ -381,7 +572,7 @@ std::shared_ptr<GoatExpertStore::Job> GoatExpertStore::start(int64_t layer, std:
 // each lane's last event is of this job or older.
 void GoatExpertStore::wait(const std::shared_ptr<Job>& job)
 {
-    if (!sources_[job->layer].pinned.defined())
+    if (!job->copies.empty())
     {
         drain(*job, *lanes_[0]);
         std::unique_lock<std::mutex> lock(mutex_);
@@ -399,7 +590,7 @@ void GoatExpertStore::wait(const std::shared_ptr<Job>& job)
 
 void GoatExpertStore::prefetch(int64_t layer)
 {
-    if (layer >= layers_ || !sources_[layer].set()) return;
+    if (layer >= layers_ || sources_[layer].file == -1) return;
     std::vector<Copy> copies;
     ahead_rows_ = 0;
     for (int64_t e = 0; e < experts_; ++e) ahead_row_[e] = entry(layer, e).slot == NONE ? (int32_t) ahead_rows_++ : NONE;
@@ -408,12 +599,12 @@ void GoatExpertStore::prefetch(int64_t layer)
     for (int64_t e = 0; e < experts_; ++e)
         if (ahead_row_[e] != NONE) copies.push_back({(int32_t) e, stage + ahead_row_[e] * slot_bytes_});
     bytes_ahead_ += (double) copies.size() * expert_bytes_[layer];
-    ahead_ = start(layer, std::move(copies));
+    ahead_ = start(layer, copies);
 }
 
 void GoatExpertStore::routes(int64_t layer, const at::Tensor& ids, const c10::optional<at::Tensor>& logits)
 {
-    TORCH_CHECK(layer >= 0 && layer < layers_ && sources_[layer].set(), "goat expert store: no such layer");
+    TORCH_CHECK(layer >= 0 && layer < layers_ && sources_[layer].file != -1, "goat expert store: no such layer");
     TORCH_CHECK(ids.is_cuda() && ids.device().index() == device_ && ids.dtype() == at::kInt && ids.is_contiguous() && ids.dim() == 2
                 && ids.size(1) == used_, "goat expert store: bad routes");
     const c10::cuda::CUDAGuard guard(ids.device());
@@ -506,9 +697,9 @@ at::Tensor GoatExpertStore::tables(int64_t layer)
     const bool adopted = ahead && ahead->layer == layer;
     if (ahead)
     {
-        if (!adopted && !sources_[ahead->layer].pinned.defined())
+        if (!adopted)
         {
-            // A pass that ended early: skip what has not been started
+            // A pass that ended early: skip the reads that have not been started
             const size_t total = ahead->copies.size(), next = std::min(ahead->next.exchange(total), total);
             ahead->done += total - next;
         }
@@ -517,6 +708,37 @@ at::Tensor GoatExpertStore::tables(int64_t layer)
 
     std::vector<uint8_t*> address(experts_, nullptr);
     std::vector<Copy> demand;
+    const auto bring = [&]
+    {
+        if (demand.empty()) return;
+        std::sort(demand.begin(), demand.end(), [](const Copy& a, const Copy& b) { return a.expert < b.expert; });
+        try { wait(start(layer, demand)); }
+        catch (...)
+        {
+            for (const Copy& c : demand)
+            {
+                Entry& x = entry(layer, c.expert);
+                if (x.slot == NONE) continue;
+                slots_[x.slot] = Slot{};
+                free_.push_back(x.slot);
+                x.slot = NONE;
+            }
+            throw;
+        }
+        for (const Copy& c : demand)
+            if (entry(layer, c.expert).slot != NONE) add_double(entry(layer, c.expert).host);
+        demand.clear();
+    };
+    const auto refill = [&]
+    {
+        while (free_.size() < spares_)
+        {
+            const int32_t s = evict(layer);
+            if (s == NONE) break;
+            free_.push_back(s);
+        }
+        close_swaps();
+    };
     int64_t rows = adopted ? ahead_rows_ : 0;
     std::vector<int64_t> staged;
     const auto take = [&](int64_t e, bool evict)
@@ -532,6 +754,12 @@ at::Tensor GoatExpertStore::tables(int64_t layer)
         for (int64_t e = 0; e < experts_; ++e)
         {
             if (!missing[e] || (bool) admit[e] != wanted || (adopted && ahead_row_[e] != NONE)) continue;
+            // What goes out takes the host memory of what came in, so that has to be on its way first
+            if (wanted && spares_ && free_.empty())
+            {
+                bring();
+                refill();
+            }
             const int32_t s = take(e, wanted);
             if (s != NONE) demand.push_back({(int32_t) e, slot_data(s)});
             else staged.push_back(e);
@@ -557,32 +785,20 @@ at::Tensor GoatExpertStore::tables(int64_t layer)
         for (int64_t e = 0; e < experts_ && adopted; ++e)
             if (missing[e] && ahead_row_[e] != NONE) address[e] = stage + ahead_row_[e] * slot_bytes_;
     }
-    if (!demand.empty())
-    {
-        std::sort(demand.begin(), demand.end(), [](const Copy& a, const Copy& b) { return a.expert < b.expert; });
-        try { wait(start(layer, demand)); }
-        catch (...)
-        {
-            for (const Copy& c : demand)
-            {
-                Entry& x = entry(layer, c.expert);
-                if (x.slot == NONE) continue;
-                slots_[x.slot] = Slot{};
-                free_.push_back(x.slot);
-                x.slot = NONE;
-            }
-            throw;
-        }
-    }
+    bring();
     // Keep those copied ahead that belong in the cache. This pass reads their stage rows
     for (const bool wanted : {true, false})
         for (int64_t e = 0; e < experts_ && adopted; ++e)
         {
             if (!missing[e] || (bool) admit[e] != wanted || ahead_row_[e] == NONE) continue;
             const int32_t s = take(e, wanted);
-            if (s != NONE)
-                ok(cudaMemcpyAsync(slot_data(s), address[e], expert_bytes_[layer], cudaMemcpyDeviceToDevice, stream), "cudaMemcpyAsync");
+            if (s == NONE) continue;
+            order_after_swaps(stream, slot_swap_[s], caller_seen_);
+            ok(cudaMemcpyAsync(slot_data(s), address[e], expert_bytes_[layer], cudaMemcpyDeviceToDevice, stream), "cudaMemcpyAsync");
+            add_double(entry(layer, e).host);
         }
+
+    refill();
 
     int64_t* mirror = table_host_.data_ptr<int64_t>() + layer * 3 * experts_;
     bool changed = false;
@@ -615,8 +831,9 @@ std::map<std::string, double> GoatExpertStore::stats() const
 {
     return {
         {"slots", (double) slots_.size()}, {"slots_free", (double) free_.size()}, {"passes", passes_}, {"uses", uses_}, {"hits", hits_},
-        {"bytes", bytes_}, {"bytes_ahead", bytes_ahead_}, {"route_s", route_s_}, {"copy_s", copy_s_},
+        {"bytes", bytes_}, {"bytes_ahead", bytes_ahead_}, {"bytes_read", bytes_read_}, {"bytes_out", bytes_out_},
+        {"route_s", route_s_}, {"copy_s", copy_s_},
     };
 }
 
-void GoatExpertStore::reset_stats() { uses_ = hits_ = bytes_ = bytes_ahead_ = route_s_ = copy_s_ = passes_ = 0; }
+void GoatExpertStore::reset_stats() { uses_ = hits_ = bytes_ = bytes_ahead_ = bytes_read_ = bytes_out_ = route_s_ = copy_s_ = passes_ = 0; }
