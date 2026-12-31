@@ -7,6 +7,7 @@ from ..ext import exllamav3_ext as ext
 from . import Module
 from .row_table import RowTable, PREFETCH_MIN_TOKENS
 from .quant.exl3_lib.ngram_codec import ROW_DIM, mul1_codebook, dequant_rows, words_per_row
+from ..util.memory import is_integrated_device
 
 """
 Hashed n-gram embedding table (Qwen3.8-Flash-Next ple_embedding and kin): maps each token position
@@ -218,6 +219,8 @@ class NGramEmbedding(Module):
         table.open(stc, stream_from_disk and not lock, allow_bf16 = not quantized,
                    what = f"n-gram table {self.key} held in RAM (--ngram_ram)", lock = lock)
         self._set_table(table, quantized)
+        if self.iq4_nl is not None and is_integrated_device(torch.device(device)):
+            table.shared_rows = PREFETCH_MIN_TOKENS * self.num_heads
         if self.scale is not None:
             self.scale.open(stc, stream_from_disk and not lock, lock = lock)
         if not loading_for_tp and stream_from_disk and not lock and cache_mb > 0:
@@ -438,11 +441,20 @@ class NGramEmbedding(Module):
             pin.uids, pin.inverse, pin.heads)
         fast_decode = (history.shape[0] == 1 and seq_len == 1 and self._disjoint_heads)
         pin.identity_heads = fast_decode
+        if self.iq4_nl is not None:
+            # _decode puts the rows in output order itself
+            pin.num_out = history.shape[0] * seq_len * self.num_heads
+            return pin.uids[:U], True
         return pin.uids[:U], fast_decode
 
     def _decode(self, packed: torch.Tensor, pin, U: int) -> torch.Tensor:
         if self.iq4_nl is not None:
-            return self._iq4_nl_rows(packed)
+            index = None if pin.identity_heads else pin.inverse[:pin.num_out]
+            if index is not None and packed.is_cuda:
+                index = index.to(packed.device, non_blocking = True)
+            rows = torch.empty((pin.num_out, self.head_dim), dtype = torch.half, device = self.device)
+            ext.ngram_iq4_nl_rows(packed, index, rows)
+            return rows
         if not self.K:
             rows = self._fp8_round_trip(packed).float() if self.fp8_rows else packed.float()
             if self.scale is not None:
@@ -491,7 +503,7 @@ class NGramEmbedding(Module):
             else x.to("cpu", torch.int64).contiguous()
         bsz = ids.shape[0]
         H = self.num_heads
-        out = self.table.lookup(ids, bsz * out_len * H, self._resolve, self._decode, self.device)
+        out = self.table.lookup(ids, bsz * out_len * H, self._resolve, self._decode, self.device, bool(params.get("pinned_staging")))
         target_dtype = out_dtype or self.out_dtype or torch.half
         out = out.view(bsz, out_len, H * self.head_dim)
         return out if out.dtype == target_dtype else out.to(target_dtype)

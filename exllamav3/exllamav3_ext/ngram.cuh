@@ -128,3 +128,10 @@ void ngram_dequant
     at::Tensor out,
     bool rotate
 );
+
+void ngram_iq4_nl_rows
+(
+    const at::Tensor& rows,
+    const c10::optional<at::Tensor>& index,
+    at::Tensor out
+);

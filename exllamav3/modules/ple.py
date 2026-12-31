@@ -50,6 +50,9 @@ class PLELayerState:
     write right-aligned trailing columns, and rewind restores the window from them. Two tensors:
     the dilated-conv state (trailing normed gated values) and the carried token-id context for
     the n-gram hashing (eos-filled at sequence start).
+
+    A rewind only notes where in the trailing columns the conv's live window begins (window_at): the
+    decode kernel reads it there, anything else has it moved to the leading columns first (settle)
     """
 
     # The window shifts in place, so only the tokens a pass parked in its trailing history columns
@@ -82,6 +85,7 @@ class PLELayerState:
         self.max_history = max_history
         self.max_batch_size = max_batch_size
         self.cache_id = cache_id
+        self.window_at = [0] * max_batch_size
 
     def get_checkpoint_size(self):
         return self.conv_state.shape[1] * self.win * 2 + self.ctx * 8
@@ -96,6 +100,7 @@ class PLELayerState:
         self.id_state = torch.full_like(self.id_state, self.module.ple_embedding.eos_token_id,
                                         device = "cpu")
         self.device = device
+        self.window_at = [0] * self.max_batch_size
 
     def free(self):
         self.conv_state = torch.empty_like(self.conv_state, device = "meta")
@@ -106,26 +111,36 @@ class PLELayerState:
         if self.device is not None:
             self.conv_state[idx].zero_()
             self.id_state[idx].fill_(self.module.ple_embedding.eos_token_id)
+            self.window_at[idx] = 0
 
     def get_state_tensors(self):
         return self.conv_state, self.id_state
 
+    def settle(self, slot: int):
+        """Move the slot's live conv window to the leading columns"""
+        p = self.window_at[slot]
+        if p > 0:
+            temp = self.conv_state[slot, :, p : p + self.win].clone()
+            self.conv_state[slot, :, :self.win].copy_(temp)
+            self.window_at[slot] = 0
+
     def rewind(self, slot: int, last_history: int, num_tokens: int):
         assert num_tokens <= last_history
         if last_history > 0:
-            p = self.conv_state.shape[-1] - num_tokens
-            temp = self.conv_state[slot, :, p - self.win : p].clone()
-            self.conv_state[slot, :, :self.win].copy_(temp)
+            if self.win > 0:
+                self.window_at[slot] = self.conv_state.shape[-1] - num_tokens - self.win
             p = self.id_state.shape[-1] - num_tokens
             temp = self.id_state[slot, p - self.ctx : p].clone()
             self.id_state[slot, :self.ctx].copy_(temp)
 
     def stash(self, slot, position: int = 0):
+        self.settle(slot)
         return (host_copy(self.conv_state[slot, :, :self.win]), host_copy(self.id_state[slot, :self.ctx]))
 
     def unstash(self, slot, stashed, position: int = 0):
         self.conv_state[slot, :, :self.win].copy_(stashed[0])
         self.id_state[slot, :self.ctx].copy_(stashed[1])
+        self.window_at[slot] = 0
 
     def tp_export(self, plan):
         return {
@@ -214,6 +229,8 @@ class PLELayer(Module):
         self.conv_kernel_size = conv_kernel_size
         self.conv_dilation = ngram_size
         self.conv_state_len = max(conv_kernel_size - 1, 0) * self.conv_dilation
+        # The decode kernel takes a whole step at once, history included
+        self._step_kernel = ext.ple_decode_step_ok(hidden_size, conv_kernel_size, self.conv_dilation)
         self.gate_scale = 1.0 / math.sqrt(hidden_size)
         self.out_dtype = out_dtype
         self.kv_proj_key = kv_proj_key
@@ -792,7 +809,7 @@ class PLELayer(Module):
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
         # A deferred mHC apply lands before its streams move to another device (as TransformerBlock)
-        if "hc_pending" in params and x.device != self.device:
+        if x.device != self.device:
             hc_flush(params)
         return super().prepare_for_device(x, params)
 
@@ -825,8 +842,10 @@ class PLELayer(Module):
 
         # Small-seq decode fast path (seq <= 8): avoids redundant _prepare_ids / _state_history allocations,
         # skips 5 separate conv_state GPU copies, and collapses all post-matmul ops + in-place
-        # conv_state shift + in-place streams update into one CUDA kernel.
-        if bsz == 1 and 1 <= seq <= 8 and not save_history and not self.stateless and self._can_decode_fast(x):
+        # conv_state shift + in-place streams update into one CUDA kernel. A speculative pass keeps its
+        # history there as well, for the convs that kernel knows
+        if bsz == 1 and 1 <= seq <= 8 and (not save_history or not self.conv_state_len or self._step_kernel) \
+                and not self.stateless and self._can_decode_fast(x):
             raw_toks = [int(ids.item())] if seq == 1 else [int(v) for v in ids[0].tolist()]
             keep_flags = []
             for rt in raw_toks:
@@ -850,6 +869,8 @@ class PLELayer(Module):
                         if win:
                             if conv_state.device == x.device:
                                 conv_state_slot = conv_state[slot]
+                                if not self._step_kernel:
+                                    rsl.settle(slot)
                             else:
                                 can_in_place_state = False
                     elif seq > 1 and win > 0:
@@ -884,10 +905,17 @@ class PLELayer(Module):
                             key_buf, val_buf,
                             self.norm_key.rms_norm_eps, self.norm_key.constant_bias,
                             self.gate_scale, self.conv_dilation, keep_scale,
+                            rsl.window_at[slot] if conv_state_slot is not None else 0,
+                            save_history and conv_state_slot is not None,
                         )
                         if id_state is not None:
-                            ctx = self.ple_embedding.context_len
-                            id_state[slot, :ctx].copy_(history[0, -ctx:])
+                            rsl.window_at[slot] = 0
+                            if save_history:
+                                w = min(id_state.shape[-1], history.shape[-1])
+                                id_state[slot, -w:].copy_(history[0, -w:])
+                            else:
+                                ctx = self.ple_embedding.context_len
+                                id_state[slot, :ctx].copy_(history[0, -ctx:])
                         if self.tp_owner is not None:
                             self.tp_collect(params["backend"], x)
                         return x
@@ -905,6 +933,8 @@ class PLELayer(Module):
 
         history, rsl, slots = self._state_history(ids, params)
         if rsl is not None:
+            for s in slots:
+                rsl.settle(s)
             conv_state, id_state = rsl.get_state_tensors()
             cs = torch.stack([conv_state[s, :, :win] for s in slots]).to(x.device) if win else None
             delta, conv_stream = self.forward_streams(x, history, params, conv_state = cs)

@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from ..model.config import Config
 from ..loader.gguf import ROW_TABLES, dequantize
+from ..util.memory import is_integrated_device
 from ..util.tensor import to2
 from ..ext import exllamav3_ext as ext
 from . import Module
@@ -39,6 +40,8 @@ class TableEmbedding:
             self.K = (table.row_words // self.groups - 1) // 16
             assert table.row_words == self.groups * (1 + 16 * self.K) and self.groups * GROUP_DIM >= hidden_size
             self.codebook = mul1_codebook(device) if device.type != "cuda" else None
+        elif gguf_type is not None and device.type == "cuda" and is_integrated_device(device):
+            table.shared_rows = DEDUP_MIN_TOKENS
 
     def resolve(self, ids: torch.Tensor, pin) -> tuple:
         # Decode-sized lookups gather their rows as they come; chunks gather each row once
@@ -50,6 +53,11 @@ class TableEmbedding:
 
     def decode(self, rows: torch.Tensor, pin, U: int, out_dtype: torch.dtype | None = None) -> torch.Tensor:
         if self.gguf_type is not None:
+            if self.device.type == "cuda":
+                dtype = torch.float32 if out_dtype == torch.float32 else torch.half
+                out = torch.empty((U, self.hidden_size), dtype = dtype, device = self.device)
+                ext.gguf_dequant_rows(rows, self.gguf_type, out)
+                return out
             rows = dequantize(rows.contiguous().view(torch.uint8), self.gguf_type, self.hidden_size)
         if self.signs is None:
             if out_dtype == torch.float32:

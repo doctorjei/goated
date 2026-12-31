@@ -61,6 +61,7 @@ class _PinSet:
         self.event = None
         self.held = False
         self.identity_heads = False
+        self.num_out = 0            # output rows of the lookup, for a decode that puts them in order itself
 
     def grow(self, n: int, row_words: int, row_dtype: torch.dtype):
         if self.uids is None or self.uids.numel() < n or self.packed.shape[1] != row_words \
@@ -95,6 +96,7 @@ class RowTable:
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
+        self.shared_rows = 0        # lookups up to this size decode from the pinned rows, not from a copy on the device
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:
@@ -569,7 +571,7 @@ class RowTable:
         resolve(ids, pin) -> (uids, in_order): the rows to gather, either the n output rows in
             output order, or the sorted unique rows with the row of each output written to
             pin.inverse[:n] (pin.uids and pin.heads are free for the module's use)
-        decode(rows, pin, U): stored rows on the device -> (U, dim) decoded rows
+        decode(rows, pin, U): stored rows on the device (pinned ones up to shared_rows) -> (U, dim) decoded rows
         synced: the caller guarantees a sync point before the next lookup (the generator's
             decode loop), so the uploads need no event to guard the staging set
         Returns the (n, dim) decoded rows on the device.
@@ -602,7 +604,8 @@ class RowTable:
                 U, in_order = dec_entry["U"], dec_entry["in_order"]
             else:
                 U, in_order = entry["future"].result() if entry is not None else self._stage(ids, pin, resolve)
-            out = decode(pin.packed[:U].to(device, non_blocking = True), pin, U)
+            rows = pin.packed[:U]
+            out = decode(rows if U <= self.shared_rows else rows.to(device, non_blocking = True), pin, U)
             if not in_order:
                 out = out.index_select(0, pin.inverse[:n].to(device, non_blocking = True))
             elif not out.is_cuda:
