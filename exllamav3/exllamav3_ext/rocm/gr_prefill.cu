@@ -72,7 +72,7 @@ struct Args
 typedef short short2_v __attribute__((ext_vector_type(2)));
 typedef _Float16 half2_v __attribute__((ext_vector_type(2)));
 
-// Orders LDS alone: __syncthreads would also drain the loads in flight for the next step
+// A barrier for shared memory only. The next step's weights may still be on their way, and __syncthreads waits for them
 __device__ __forceinline__ void lds_barrier()
 {
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
