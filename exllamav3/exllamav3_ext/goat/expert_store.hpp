@@ -3,7 +3,7 @@
 // The caching rules (Entry, keep, admission, victims) are ported from Gufo's src/runtime/hip/expert_stream/store.cpp:
 // MIT License
 // Copyright (c) 2026 gufo contributors
-// The full license text is in the LICENSE file of that project.
+// The full license text is in the LICENSE file of this directory.
 
 #include <ATen/Tensor.h>
 #include <c10/util/Optional.h>
