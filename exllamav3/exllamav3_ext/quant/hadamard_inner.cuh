@@ -12,6 +12,8 @@
 // NemoChonk non-gated clamped relu2: relu(act_limit * tanh(u / act_limit))^2
 #define ACT_CLAMPED_RELU2_NOGATE 6
 
+#include "../hc_lanes.cuh"
+
 // Hadamard transform 128-element vector across one warp, with optional pre and post scales
 
 __device__ inline half hreduce(half2 x)
@@ -25,10 +27,10 @@ __device__ inline void shuffle_had_f4x32(float& h0, float& h1, float& h2, float&
     for (int i = 1; i < 32; i <<= 1)
     {
         const float sign = (lane_id & i) ? -1.0f : 1.0f;
-        h0 = fmaf(h0, sign, __shfl_xor_sync(0xffffffffu, h0, i));
-        h1 = fmaf(h1, sign, __shfl_xor_sync(0xffffffffu, h1, i));
-        h2 = fmaf(h2, sign, __shfl_xor_sync(0xffffffffu, h2, i));
-        h3 = fmaf(h3, sign, __shfl_xor_sync(0xffffffffu, h3, i));
+        h0 = fmaf(h0, sign, hc_xor(h0, i));
+        h1 = fmaf(h1, sign, hc_xor(h1, i));
+        h2 = fmaf(h2, sign, hc_xor(h2, i));
+        h3 = fmaf(h3, sign, hc_xor(h3, i));
     }
 }
 
@@ -38,8 +40,8 @@ __device__ inline void shuffle_had_f2x32(float& v, float& w, const int lane_id)
     for (int i = 1; i < 32; i <<= 1)
     {
         const float sign = (lane_id & i) ? -1.0f : 1.0f;
-        v = fmaf(v, sign, __shfl_xor_sync(0xffffffffu, v, i));
-        w = fmaf(w, sign, __shfl_xor_sync(0xffffffffu, w, i));
+        v = fmaf(v, sign, hc_xor(v, i));
+        w = fmaf(w, sign, hc_xor(w, i));
     }
 }
 
@@ -49,7 +51,7 @@ __device__ inline float shuffle_had_fx32(float v, const int lane_id)
     for (int i = 1; i < 32; i <<= 1)
     {
         const float sign = (lane_id & i) ? -1.0f : 1.0f;
-        v = fmaf(v, sign, __shfl_xor_sync(0xffffffffu, v, i));
+        v = fmaf(v, sign, hc_xor(v, i));
     }
     return v;
 }
