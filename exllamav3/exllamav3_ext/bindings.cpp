@@ -10,6 +10,7 @@
 
 #include "norm.cuh"
 #include "hgemm.cuh"
+#include "gguf_gemm.cuh"
 #include "turing/fa75.cuh"
 #include "rope.cuh"
 #include "activation.cuh"
@@ -166,6 +167,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
+    m.def("ngram_iq4_nl_rows", &ngram_iq4_nl_rows, "ngram_iq4_nl_rows");
     py::class_<NgramRowCache>(m, "NgramRowCache")
         .def(py::init<int64_t, int64_t, int64_t>(),
              py::arg("num_rows"), py::arg("row_bytes"), py::arg("budget_bytes"))
@@ -299,6 +301,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("n_stride_list") = py::none(), py::arg("had_src_list") = py::none(), py::arg("num_had_src") = 0,
           py::arg("n_div") = 0);
     m.def("hgemm", &hgemm, "hgemm");
+    m.def("gguf_q6k_gemm", &gguf_q6k_gemm, "gguf_q6k_gemm");
+    m.def("gguf_dequant_rows", &gguf_dequant_rows, "gguf_dequant_rows");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
     m.def("igemm_recon", &igemm_recon, "igemm_recon");

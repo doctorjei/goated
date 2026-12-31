@@ -1374,3 +1374,5 @@ void ngram_dequant
     );
     cuda_check(cudaPeekAtLastError());
 }
+
+#include "ngram_iq4_nl.cuh"

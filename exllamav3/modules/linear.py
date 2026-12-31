@@ -7,7 +7,7 @@ import torch
 import numpy as np
 from ..model.config import Config
 from . import Module
-from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3
+from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3, LinearGGUF
 from .quant.exl3_lib.hessian_packed import accumulate_, packed_numel
 from .quant.exl3_lib import quantize_exl3, quantize_exl3_batch
 from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
@@ -663,6 +663,15 @@ class Linear(Module):
         self.quant_type = "exl3"
         return True
 
+    def load_gguf(self, key: str) -> bool:
+        if not self.config.stc.has_tensor(key + ".q6_k"):
+            return False
+        assert not self.is_sliced and self.out_features == self.out_features_unpadded, f"{key}: a Q6_K layer has to be whole"
+        self.used_alt_key = key == self.alt_key
+        self.inner = LinearGGUF(self.in_features, self.out_features, self.config.stc.get_tensor(key + ".q6_k", self.device), self.out_dtype)
+        self.quant_type = "gguf"
+        return True
+
 
     @override
     def can_defer_load(self):
@@ -677,6 +686,7 @@ class Linear(Module):
         if self.alt_key:
             keys += [self.alt_key]
         if any(self.load_exl3(k) for k in keys): return
+        if any(self.load_gguf(k) for k in keys): return
         if any(self.load_fp16(k) for k in keys): return
         raise ValueError(f"No tensors found for {self.key} matching supported quantization format.")
 
@@ -1041,6 +1051,8 @@ class Linear(Module):
         # alt_key is only used when loading unquantized model
         if self.is_exl3_storage(self.key):
             return sum(self.config.stc.get_tensor_sizes(prefix = self.key))
+        elif self.config.stc.has_tensor(self.key + ".q6_k"):
+            return self.config.stc.get_tensor_size(self.key + ".q6_k")
         else:
             return 2 * self.in_features * self.out_features
     def storage_size(self):

@@ -4,6 +4,8 @@ from functools import partial
 import torch
 from torch import nn
 from ..model.config import Config
+from ..loader.gguf import ROW_TABLES, dequantize
+from ..util.memory import is_integrated_device
 from ..util.tensor import to2
 from ..ext import exllamav3_ext as ext
 from . import Module
@@ -17,6 +19,7 @@ Token embedding table. Three storage forms, all behind the same lookup:
 
     <key>.weight                   -> resident nn.Embedding (the default)
     <key>.weight, streamed         -> rows gathered from disk per forward (RowTable)
+    <key>.q8_0, .q6_k              -> rows in GGUF's blocks (loader/gguf.py), in RAM or streamed
     <key>.trellis + <key>.signs    -> quantized table (see ngram_codec), held in RAM or streamed,
                                       decoded on the device
 """
@@ -26,8 +29,9 @@ DEDUP_MIN_TOKENS = 16
 class TableEmbedding:
     """Stands in for nn.Embedding when the table is a RowTable"""
 
-    def __init__(self, table: RowTable, hidden_size: int, device: torch.device, signs: torch.Tensor | None):
+    def __init__(self, table: RowTable, hidden_size: int, device: torch.device, signs: torch.Tensor | None, gguf_type: int | None = None):
         self.table = table
+        self.gguf_type = gguf_type
         self.hidden_size = hidden_size
         self.device = device = torch.device(device)     # (TP ranks name their device by index)
         self.signs = signs
@@ -36,6 +40,8 @@ class TableEmbedding:
             self.K = (table.row_words // self.groups - 1) // 16
             assert table.row_words == self.groups * (1 + 16 * self.K) and self.groups * GROUP_DIM >= hidden_size
             self.codebook = mul1_codebook(device) if device.type != "cuda" else None
+        elif gguf_type is not None and device.type == "cuda" and is_integrated_device(device):
+            table.shared_rows = DEDUP_MIN_TOKENS
 
     def resolve(self, ids: torch.Tensor, pin) -> tuple:
         # Decode-sized lookups gather their rows as they come; chunks gather each row once
@@ -46,6 +52,13 @@ class TableEmbedding:
         return uids, False
 
     def decode(self, rows: torch.Tensor, pin, U: int, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        if self.gguf_type is not None:
+            if self.device.type == "cuda":
+                dtype = torch.float32 if out_dtype == torch.float32 else torch.half
+                out = torch.empty((U, self.hidden_size), dtype = dtype, device = self.device)
+                ext.gguf_dequant_rows(rows, self.gguf_type, out)
+                return out
+            rows = dequantize(rows.contiguous().view(torch.uint8), self.gguf_type, self.hidden_size)
         if self.signs is None:
             if out_dtype == torch.float32:
                 return rows.float()
@@ -105,7 +118,10 @@ class Embedding(Module):
         self.compiled = None
 
         # A quantized table is decoded on the device, from ids that stay on the CPU
-        quantized = allow_table and config is not None and config.stc.has_tensor(key + ".trellis")
+        self.gguf_type = None
+        if allow_table and config is not None:
+            self.gguf_type = next((t for t, n in ROW_TABLES.items() if config.stc.has_tensor(f"{key}.{n}")), None)
+        quantized = allow_table and config is not None and config.stc.has_tensor(key + ".trellis") or self.gguf_type is not None
         self.caps.update({
             "prefer_cpu": not quantized,
             "x_cpu": quantized,
@@ -125,12 +141,16 @@ class Embedding(Module):
         if table is not None:
             signs = stc.get_tensor(self.key + ".signs", device, no_defer = True)
             table.open(stc, stream_from_disk)
+        elif self.gguf_type is not None:
+            signs = None
+            table = RowTable.find(stc, self.key, ROW_TABLES[self.gguf_type])
+            table.open(stc, stream_from_disk)
         elif stream_from_disk and stc.get_tensor_handle(self.key + ".weight", optional = True) is not None:
             signs = None
             table = RowTable.find(stc, self.key, "weight")
             table.open(stc, True)
         if table is not None:
-            self.embedding = TableEmbedding(table, self.hidden_size, device, signs)
+            self.embedding = TableEmbedding(table, self.hidden_size, device, signs, self.gguf_type)
             return
         weight = stc.get_tensor(self.key + ".weight", self.device, float2half = True, allow_bf16 = True)
         self._numel = weight.numel()
