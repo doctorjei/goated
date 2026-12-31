@@ -38,6 +38,7 @@
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
 #if defined(USE_ROCM)
+    #include "rocm/quant/exl3_group_rdna.cuh"
     #include "rocm/weights_ahead.cuh"
 #endif
 

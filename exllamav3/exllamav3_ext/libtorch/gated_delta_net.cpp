@@ -1,6 +1,7 @@
 #include <Python.h>
 #include <cstdlib>
 #include "gated_delta_net.h"
+#include "exl3_group.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -363,7 +364,31 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     // qkv/z projections: bypass BC_LinearEXL3::run_gr, which hard-refuses graph capture above 1
     // row -- call exl3_gemm_gr directly with this slot's own xh scratch instead, exactly like
     // BC_GatedMLP::run_bszN_gr does for shared-expert projections
-    if (use_qkvz)
+#if defined(USE_ROCM)
+    // A few rows of one sequence: both projections and the convolution in one launch
+    if (use_qkvz && !gdp && !graph && !active_lora && bsz == 1 && gdn_fuse_conv_enabled() && conv1d_weight.size(1) == 4 &&
+        conv_state.scalar_type() == at::kBFloat16 && conv_state.is_contiguous() && conv_state.size(1) == s.conv_out.size(2) &&
+        conv1d_weight.scalar_type() == at::kBFloat16 && conv1d_weight.is_contiguous() &&
+        (!conv1d_bias || (conv1d_bias->scalar_type() == at::kBFloat16 && conv1d_bias->is_contiguous())) &&
+        s.conv_out.scalar_type() == at::kBFloat16 && s.conv_out.is_contiguous() &&
+        slots.scalar_type() == at::kInt && slots.is_contiguous())
+    {
+        Exl3Group g;
+        g.add_conv(*qkv_proj, 0);
+        g.add(*z_proj, s.z_flat);
+        const Exl3GroupConv c =
+        {
+            conv_state.data_ptr(), (const int*) slots.data_ptr(), conv1d_weight.data_ptr(), conv1d_bias ? conv1d_bias->data_ptr() : nullptr,
+            s.conv_out.data_ptr(), (int) s.conv_out.size(2), (int) conv_state.size(2), history
+        };
+        conv_fused = g.launch(x, nullptr, &c);
+    }
+#endif
+    if (conv_fused)
+    {
+        // s.conv_out and s.z are in place
+    }
+    else if (use_qkvz)
     {
         // All input projections as one sliced mgemm into the statics (no biases by construction)
         TORCH_CHECK(x.is_contiguous(), "BC_GatedDeltaNetSplit: input must be contiguous");
