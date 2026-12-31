@@ -10,6 +10,7 @@ from ..util.memory import (
     set_memory_fraction_reserve,
     set_memory_fraction_use,
     unset_memory_fraction,
+    expandable_segments_enabled,
     free_mem,
     device_mem_info,
     gc_paused,
@@ -407,11 +408,12 @@ class Model_LSMixin(ABC):
                         num_exports = len(params.get("export_states") or [])
                         prev_gr_export_next = params.get("_gr_export_next")
 
-                        # What the measuring forward before this one left in the allocator goes back to the
-                        # device, or the weights settle in it: every later pass then needs memory of its
-                        # own next to the pieces, 10 GiB of them for 16k chunks of a 35B MoE
+                        # Without expandable segments, give back what the last measuring forward left in the
+                        # allocator. Otherwise the weights settle in it, and what remains of its blocks is
+                        # too small for later forwards
                         if load_device.type == "cuda" and torch.cuda.memory_reserved(load_device) - \
-                                torch.cuda.memory_allocated(load_device) > AUTOSPLIT_MAX_CACHED:
+                                torch.cuda.memory_allocated(load_device) > AUTOSPLIT_MAX_CACHED and \
+                                not expandable_segments_enabled(load_device):
                             with torch.cuda.device(load_device):
                                 torch.cuda.empty_cache()
 
