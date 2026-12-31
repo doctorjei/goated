@@ -17,6 +17,7 @@ A few defaults differ between the CUDA and ROCm builds. They are collected in
 | `EXL3_MOE_FUSED_ROWS` | `128` | `512` | the RDNA fused MoE kernel tiles the rows itself |
 | `EXL3_MOE_BATCH_RECON` | `1` | `0` | same |
 | `EXL3_MOE_MTILE` | `1` | `0` | same (no 32 / 64-row instances of the RDNA kernel) |
+| `EXL3_INT8_PREFILL` | `1` | `0` | RDNA3 multiplies fp16 as fast, with outputs closer to the original model's |
 
 ## Attention
 
@@ -437,7 +438,7 @@ per-expert MoE dequant path (small row counts per expert), the rotated-basis pip
 (input Hadamard → GEMM → output Hadamard) is kept. Set to `1` to force the rotated-basis
 pipeline everywhere, for A/B testing.
 
-### `EXL3_INT8_PREFILL` (default: `1`; CUDA `sm_80+` and ROCm RDNA3/RDNA4)
+### `EXL3_INT8_PREFILL` (default: `1` on CUDA `sm_80+`, `0` on ROCm; RDNA3/RDNA4)
 
 INT8 tensor-core prefill path for `mul1`-quantized `LinearEXL3` layers up to
 `EXL3_INT8_PREFILL_MAX_K` (128-aligned shapes, fp16 activations) when the reconstruct-then-GEMM
@@ -451,7 +452,7 @@ automatically fall back to the fp16 reconstruct path. On ROCm the fused MoE kern
 has its own switch, `EXL3_ROCM_MOE_INT8`.
 
 - `0`: disables the path (always uses fp16 reconstruct + `hgemm_recon`).
-- `1` (default): custom INT8 GEMM (`igemm_had_dequant`; `mma.sync.aligned.m16n8k32` on CUDA,
+- `1` (default on CUDA): custom INT8 GEMM (`igemm_had_dequant`; `mma.sync.aligned.m16n8k32` on CUDA,
   `v_wmma_i32_16x16x16_iu8` on RDNA3/RDNA4 in `rocm/igemm_had_rocm.cu`) with the 128-point output
   Hadamard, dequantization scales, and `svh` sign vector fused into the shared-memory epilogue.
   Allocates no `int32` accumulator scratch buffer and delivers ~1.5–2.3× long-chunk prefill
