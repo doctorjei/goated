@@ -138,7 +138,7 @@ def _value_heads(kv: dict, unit: int) -> np.ndarray:
 
 # qwen4exp names. A value is the name in the file or (name, rows, columns), either of which may be None for all;
 # rows are outputs
-def _qwen4exp_names(kv: dict, tensors: dict) -> dict:
+def _qwen4exp_names(kv: dict) -> dict:
     p = "model.language_model"
     hidden, inner, state = (kv[f"qwen4exp.{k}"] for k in ("embedding_length", "ssm.inner_size", "ssm.state_size"))
     qk = kv["qwen4exp.ssm.group_count"] * state
@@ -184,31 +184,30 @@ def _qwen4exp_names(kv: dict, tensors: dict) -> dict:
 class GGUFCollection(SafetensorsCollection):
 
     @staticmethod
-    def find(directory: str) -> str | None:
+    def find(directory: str) -> GGUFFile | None:
         """The model file of a directory that has a GGUF file with Goat experts and no safetensors weights of the model"""
         files = os.listdir(directory)
         if any(f.startswith("model") and f.endswith(".safetensors") for f in files):
             return None
         for f in sorted(files):
-            path = os.path.join(directory, f)
-            if f.endswith(".gguf") and "blk.0.ffn_gate_inp.weight" in GGUFFile(path).tensors:
-                return path
+            if f.endswith(".gguf") and "blk.0.ffn_gate_inp.weight" in (g := GGUFFile(os.path.join(directory, f))).tensors:
+                return g
         return None
 
-    def __init__(self, directory: str, path: str, load_method: str | None = None, tensor_name_fixes: dict | None = None):
+    def __init__(self, directory: str, gguf: GGUFFile, load_method: str | None = None, tensor_name_fixes: dict | None = None):
         super().__init__(directory, load_method, tensor_name_fixes)
-        g = self.gguf = GGUFFile(path)
+        g, path = gguf, gguf.path
+        self.gguf = g
         arch = g.kv.get("general.architecture")
         if arch != "qwen4exp":
             raise ValueError(f"{path}: architecture {arch} is not supported")
         self.virtual = {}
-        self.goat = {}              # expert tensor prefix -> (type, rows, cols)
-        self.tensor_files.append(path)
-        self.handles[path] = None
-        self.header = self.file_headers[path] = {"_header_offset": 0}
+        self.goat = {}              # expert tensor prefix -> type
+        self._add_file(g)
+        self.header = self.file_headers[path]
         self.used = set()
 
-        for name, src in _qwen4exp_names(g.kv, g.tensors).items():
+        for name, src in _qwen4exp_names(g.kv).items():
             src, rows, cols = src if isinstance(src, tuple) else (src, None, None)
             if src + ".weight" in g.tensors:
                 self._map(name, src, rows, cols)
@@ -227,26 +226,26 @@ class GGUFCollection(SafetensorsCollection):
         kv, p = self.gguf.kv, "qwen4exp.ple"
         if kind != IQ4_NL or rows < sum(kv[f"{p}.head_vocab_sizes"]):
             raise ValueError(f"{path}: not the model's n-gram table")
-        n = dim // 32 * 18
-        if offset + rows * n > t.size:
-            raise ValueError(f"{path} is cut short")
-        self.tensor_files.append(path)
-        self.handles[path] = None
+        self._add_file(t)
         for i in kv[f"{p}.layers"]:
             key = f"model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding"
-            self.file_headers.setdefault(path, {"_header_offset": 0})[f"{key}.iq4_nl"] = {
-                "dtype": "I16", "shape": [rows, n // 2], "data_offsets": [offset, offset + rows * n]}
-            self.tensor_file_map[f"{key}.iq4_nl"] = path
+            self._add(f"{key}.iq4_nl", "I16", [rows, dim // 32 * 9], offset, t)
             for name in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
                 values = kv[f"{p}.{name}"]
                 self._add_virtual(f"{key}.{name}", "I64", [len(values)], lambda v = values: torch.tensor(v, dtype = torch.long))
 
-    def _add(self, key: str, dtype: str, shape: list, offset: int):
+    def _add_file(self, file: GGUFFile):
+        self.tensor_files.append(file.path)
+        self.handles[file.path] = None
+        self.file_headers[file.path] = {"_header_offset": 0}
+
+    def _add(self, key: str, dtype: str, shape: list, offset: int, file: GGUFFile | None = None):
+        file = file or self.gguf
         n = math.prod(shape) * convert_dtype(dtype)[2]
-        if offset + n > self.gguf.size:
-            raise ValueError(f"{key} ends past the end of {self.gguf.path}")
-        self.header[key] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + n]}
-        self.tensor_file_map[key] = self.gguf.path
+        if offset + n > file.size:
+            raise ValueError(f"{key} ends past the end of {file.path}")
+        self.file_headers[file.path][key] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + n]}
+        self.tensor_file_map[key] = file.path
 
     def _add_virtual(self, key: str, dtype: str, shape: list, fn):
         n = math.prod(shape) * convert_dtype(dtype)[2]
@@ -354,7 +353,7 @@ class GGUFCollection(SafetensorsCollection):
                 raise ValueError(f"{b}.ffn_{k}_exps: experts of type {t:#x} are not supported")
             slab = goat_slab_bytes(t, rows, cols)
             self._add(f"{l}.mlp.experts.{k}_proj.goat", "U8", [n, slab], offset)
-            self.goat[f"{l}.mlp.{k}"] = (t, rows, cols)
+            self.goat[f"{l}.mlp.{k}"] = t
             self._add(f"{l}.mlp.experts.{k}_proj.svh", "F16", [rows], self._signs(f"{b}.ffn_{k}_exps", "sv"))
         self._add(f"{l}.mlp.experts.gate_up_proj.suh", "F16", [cols if k != "down" else rows], self._signs(f"{b}.ffn_experts", "su"))
         self._add(f"{l}.mlp.experts.down_proj.suh", "F16", [cols], self._signs(f"{b}.ffn_down_exps", "su"))
