@@ -17,7 +17,12 @@ from ..util.memory import (
 from ..util.progress import ProgressBar
 from ..util.tensor import g_tensor_cache
 from .config import Config
+from ..ext import exllamav3_ext as ext
 from abc import ABC, abstractmethod
+
+# Decode steps of up to this many rows have the last-level cache filled ahead of them (rocm/weights_ahead.cu)
+_weights_ahead = hasattr(ext, "weights_ahead_begin")
+WEIGHTS_AHEAD_MAX_ROWS = 8
 
 
 def _unload_keep_pinned(module):
@@ -601,6 +606,10 @@ class Model_LSMixin(ABC):
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
+        if _weights_ahead and self.output_device is not None and (dev := torch.device(self.output_device)).type == "cuda":
+            # A decode step reads its weights in the same order every time: the extension brings them in ahead of it
+            decode = not prefill and a == 0 and x.shape[0] * x.shape[1] <= WEIGHTS_AHEAD_MAX_ROWS
+            ext.weights_ahead_begin(dev.index or 0, id(self) if decode else 0)
         if prefill:
             for i in range(a, b):
                 module, instance, idx = mods[i]
@@ -612,8 +621,7 @@ class Model_LSMixin(ABC):
                     pending = params.pop("resid_pending", None)
                     if pending is not None:
                         x += pending
-                    if "hc_pending" in params:
-                        hc_flush(params)
+                    hc_flush(params)
                 # Fold this block's MLP residual add into the next block's input norm (same section & device)
                 nxt = mods[i + 1][0] if i + 1 < b else None
                 params["resid_defer"] = (
@@ -639,8 +647,7 @@ class Model_LSMixin(ABC):
                 pending = params.pop("resid_pending", None)
                 if pending is not None:
                     x += pending
-                if "hc_pending" in params:
-                    hc_flush(params)
+                hc_flush(params)
             # A block may leave its final residual add to the next block's input norm (same device)
             nxt = mods[i + 1][0] if i + 1 < b else None
             params["resid_defer"] = (
@@ -660,7 +667,9 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         self.run_section(x, params, 0, self.last_kv_end, True)
-        hc_flush(params)
+        # The residual ends here, with what is still deferred into it
+        params.pop("hc_pending", None)
+        params.pop("hc_tiles", None)
         params.pop("_gr_export_next", None)
         del params["prefill"]
         return None
