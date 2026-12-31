@@ -606,7 +606,8 @@ class Model_LSMixin(ABC):
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
-        if _weights_ahead and self.output_device is not None and (dev := torch.device(self.output_device)).type == "cuda":
+        out_device = getattr(self, "output_device", None)
+        if _weights_ahead and out_device is not None and (dev := torch.device(out_device)).type == "cuda":
             # A decode step reads its weights in the same order every time: the extension brings them in ahead of it
             decode = not prefill and a == 0 and x.shape[0] * x.shape[1] <= WEIGHTS_AHEAD_MAX_ROWS
             ext.weights_ahead_begin(dev.index or 0, id(self) if decode else 0)
