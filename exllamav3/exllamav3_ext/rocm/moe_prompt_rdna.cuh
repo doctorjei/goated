@@ -26,6 +26,9 @@ typedef _Float16 half2_v __attribute__((ext_vector_type(2)));
 // uint4 is a struct: the compiler leaves one in memory that is only copied
 typedef uint32_t quad __attribute__((ext_vector_type(4)));
 
+// Takes a copy: __builtin_bit_cast of an element of a vector reads element 0, whichever it is given
+__device__ __forceinline__ half2_v as_half2(uint32_t v) { return __builtin_bit_cast(half2_v, v); }
+
 __device__ __forceinline__ half16_t lds_fragment(const half* p)
 {
     quad v[2];
@@ -121,10 +124,10 @@ __global__ __launch_bounds__(THREADS) void router_kernel
     // The shared expert's gate: eight of every 16 columns to a half of the warp
     const auto dot = [] (quad u, quad v, float g)
     {
-        g = __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_v, u.x), __builtin_bit_cast(half2_v, v.x), g, false);
-        g = __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_v, u.y), __builtin_bit_cast(half2_v, v.y), g, false);
-        g = __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_v, u.z), __builtin_bit_cast(half2_v, v.z), g, false);
-        return __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_v, u.w), __builtin_bit_cast(half2_v, v.w), g, false);
+        g = __builtin_amdgcn_fdot2(as_half2(u.x), as_half2(v.x), g, false);
+        g = __builtin_amdgcn_fdot2(as_half2(u.y), as_half2(v.y), g, false);
+        g = __builtin_amdgcn_fdot2(as_half2(u.z), as_half2(v.z), g, false);
+        return __builtin_amdgcn_fdot2(as_half2(u.w), as_half2(v.w), g, false);
     };
     fetch(0);
     WmmaFragC z[TILES];
