@@ -24,6 +24,9 @@ from abc import ABC, abstractmethod
 _weights_ahead = hasattr(ext, "weights_ahead_begin")
 WEIGHTS_AHEAD_MAX_ROWS = 8
 
+# Free memory the allocator may hold while the autosplit loader brings in the next module
+AUTOSPLIT_MAX_CACHED = 256 << 20
+
 
 def _unload_keep_pinned(module):
     """Unload a module but leave its children placed on the split's attention device (caps["attn_device"],
@@ -369,6 +372,14 @@ class Model_LSMixin(ABC):
 
                         num_exports = len(params.get("export_states") or [])
                         prev_gr_export_next = params.get("_gr_export_next")
+
+                        # What the measuring forward before this one left in the allocator goes back to the
+                        # device, or the weights settle in it: every later pass then needs memory of its
+                        # own next to the pieces, 10 GiB of them for 16k chunks of a 35B MoE
+                        if load_device.type == "cuda" and torch.cuda.memory_reserved(load_device) - \
+                                torch.cuda.memory_allocated(load_device) > AUTOSPLIT_MAX_CACHED:
+                            with torch.cuda.device(load_device):
+                                torch.cuda.empty_cache()
 
                         # Load module
                         defer = module.can_defer_load()
