@@ -304,6 +304,7 @@ def cuda_cflags(cuda_home: str | None = None, debug: bool = False, hip: bool = F
         flags += ["-lineinfo"]
     flags += [
         "-O3", "--use_fast_math",
+        "--expt-relaxed-constexpr",     # goat/: constexpr format descriptions used in kernels
         "-Xcudafe", "--diag_suppress=177",
         "-Xcudafe", "--diag_suppress=20012",
     ]

@@ -39,6 +39,7 @@
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
+#include "goat/goat_ext.cuh"
 #if defined(USE_ROCM)
     #include "rocm/gr_mix_q8.cuh"
     #include "rocm/gr_prefill.cuh"
@@ -230,6 +231,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gr_mix_gate_upx", &gr_mix_gate_upx, "gr_mix_gate_upx",
           py::arg("t_in"), py::arg("upx_h"), py::arg("xw_in"), py::arg("mixed_out"));
     m.def("routing_std", &routing_std, "routing_std");
+    m.def("routing_std_fused", &routing_std_fused, "routing_std_fused");
     m.def("routing_gemm_det", &routing_gemm_det, "routing_gemm_det");
     m.def("det_quant_weight", &det_quant_weight, "det_quant_weight");
     m.def("det_quant_upx", &det_quant_upx, "det_quant_upx");
@@ -377,6 +379,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("mul_softplus_broadcast_", &mul_softplus_broadcast_, "mul_softplus_broadcast_");
     m.def("add_sigmoid_gate_proj", &add_sigmoid_gate_proj, "add_sigmoid_gate_proj");
     m.def("add", &add, "add");
+
+    m.def("goat_experts", &goat_experts, "goat_experts",
+          py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("x"), py::arg("experts"),
+          py::arg("weights"), py::arg("shared"), py::arg("shared_gate"), py::arg("out"), py::arg("store") = nullptr, py::arg("layer") = 0);
+    m.def("goat_moe", &goat_moe, "goat_moe",
+          py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("shared_expert"), py::arg("experts_per_token"),
+          py::arg("gates"), py::arg("x"), py::arg("out"), py::arg("store") = nullptr, py::arg("layer") = 0);
+    py::class_<GoatExpertStore, std::shared_ptr<GoatExpertStore>>(m, "GoatExpertStore")
+        .def(py::init<int, int64_t, int64_t, std::vector<std::vector<int64_t>>, int64_t, at::Tensor, int>(),
+             py::arg("device"), py::arg("experts"), py::arg("experts_per_token"), py::arg("slab_bytes"), py::arg("cache_bytes"), py::arg("host"), py::arg("threads"))
+        .def("load", &GoatExpertStore::load, py::arg("layer"), py::arg("path"), py::arg("offsets"), py::call_guard<py::gil_scoped_release>())
+        .def("unload", &GoatExpertStore::unload, py::arg("layer"), py::call_guard<py::gil_scoped_release>())
+        .def("routes", &GoatExpertStore::routes, py::arg("layer"), py::arg("ids"), py::arg("logits") = c10::nullopt, py::call_guard<py::gil_scoped_release>())
+        .def("tables", &GoatExpertStore::tables, py::arg("layer"), py::call_guard<py::gil_scoped_release>())
+        .def("stats", &GoatExpertStore::stats)
+        .def("reset_stats", &GoatExpertStore::reset_stats)
+        .def_property_readonly("slot_bytes", &GoatExpertStore::slot_bytes)
+        .def_property_readonly("num_slots", &GoatExpertStore::num_slots);
+    m.def("goat_moe_fits", &goat_moe_fits, "goat_moe_fits");
+    m.def("goat_moe_prompt", &goat_moe_prompt, "goat_moe_prompt",
+          py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("experts_per_token"), py::arg("gates"),
+          py::arg("x"), py::arg("shared"), py::arg("out"), py::arg("store") = nullptr, py::arg("layer") = 0);
+    m.def("goat_moe_prompt_fits", &goat_moe_prompt_fits, "goat_moe_prompt_fits");
+    m.def("goat_experts_supported", &goat_experts_supported, "goat_experts_supported");
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");
