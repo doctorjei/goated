@@ -47,7 +47,7 @@ struct BC_DFlash2Round
     int64_t vocab;                                  // outputs that are tokens
     int64_t head_prefix, head_tail;                 // small head: outputs below head_prefix and from head_tail on
     c10::optional<at::Tensor> head_sketch, head_scratch;    // of head_screen; none: only the full product
-    double scale, softcap;
+    double scale;
     at::Tensor gate_proj, pred_codebook, succ_codebook;
 
     std::shared_ptr<BC_LinearEXL3> fc;              // concatenated taps -> hidden
@@ -55,9 +55,6 @@ struct BC_DFlash2Round
     at::Tensor kv_ptrs_trellis, kv_ptrs_suh, kv_ptrs_svh;   // key projections of every layer, then the value projections
     float kv_K;
     bool kv_mcg, kv_mul1;
-#if defined(USE_ROCM)
-    std::vector<Exl3GroupMatrix> kv_group;          // the same for one launch
-#endif
 
     int rows, hidden, taps, groups, layers, num_taps, top_k;
     at::Tensor x, y, z, o, dyn, h, gate, logits, unary, cands, counters, seqlens;
@@ -65,7 +62,6 @@ struct BC_DFlash2Round
     std::vector<at::Tensor> k_rings, v_rings, k_norms;
     Ticket tickets[TICKETS];
     int next_ticket = 0;
-    int64_t slow_waits = 0;                         // rounds the host had to wait for with a stream synchronization
 
     BC_DFlash2Round
     (
@@ -87,7 +83,6 @@ struct BC_DFlash2Round
         c10::optional<at::Tensor> _head_sketch,
         c10::optional<at::Tensor> _head_scratch,
         double _scale,
-        double _softcap,
         at::Tensor _gate_proj,
         at::Tensor _pred_codebook,
         at::Tensor _succ_codebook,

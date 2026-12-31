@@ -4,12 +4,12 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
-#include <cstring>
 #include <mutex>
 #include "../util.h"
 #include "../util.cuh"
 #include "../hc_lanes.cuh"
 #include "phases_rdna.cuh"
+#include "rdna3.cuh"
 #include "weights_ahead.cuh"
 
 // Decode mix of GatedResidual (modules/hyperconnections.py) in one launch, on the integer dot products of RDNA3, from the
@@ -50,6 +50,8 @@
 namespace
 {
 
+using namespace rdna3;
+
 constexpr unsigned THREADS = 256;
 constexpr unsigned WAVES = THREADS / 32;
 constexpr unsigned H = 4;                       // streams
@@ -76,22 +78,18 @@ struct Args
     half* mixed;                    // (R, D)
     float* post;                    // (R, H)
     float eps;
-    const void* next;               // weights the next kernel reads first
-    size_t next_bytes;
     WeightsMark mark;
 };
 
 struct State
 {
-    unsigned taken[4];              // items taken: norm rows, down tiles, units of the up projection, chunks of next
+    unsigned taken[3];              // items taken: norm rows, down tiles, units of the up projection
     unsigned done[3];               // norm rows, down tiles and units finished
     unsigned loading;               // down tiles whose weight loads are issued
     unsigned exited;                // blocks finished
     float down[MAX_R * MAX_LR];
     float dots[MAX_R * H * (MAX_D / 32)];       // inject sums of the waves
 };
-
-__device__ __forceinline__ float sigmoid(float x) { return __builtin_amdgcn_rcpf(1.0f + __expf(-x)); }
 
 __device__ __forceinline__ int dot8(const int (&w)[2], const int (&x)[2])
 {
@@ -103,26 +101,10 @@ __device__ __forceinline__ int dot8(const int (&w)[2], const int (&x)[2])
 #endif
 }
 
-// Every lane receives the sum over the wave
-__device__ __forceinline__ float wave_sum(float v)
-{
-    v += hc_xor<16>(v);
-    v += hc_xor<8>(v);
-    v += hc_xor<4>(v);
-    v += hc_xor<2>(v);
-    v += hc_xor<1>(v);
-    return v;
-}
-
 // int8 codes of 32 consecutive values, one to a lane
 __device__ __forceinline__ void quantize(float v, Q8Values* y)
 {
-    float mx = fabsf(v);
-    mx = fmaxf(mx, hc_xor<16>(mx));
-    mx = fmaxf(mx, hc_xor<8>(mx));
-    mx = fmaxf(mx, hc_xor<4>(mx));
-    mx = fmaxf(mx, hc_xor<2>(mx));
-    mx = fmaxf(mx, hc_xor<1>(mx));
+    const float mx = hc_xor_max<1, 32>(fabsf(v), ~0u);
     const float inv = mx > 0.0f ? 127.0f * __builtin_amdgcn_rcpf(mx) : 0.0f;
     const int lane = threadIdx.x % 32;
     y->q[lane] = (int8_t) __float2int_rn(v * inv);
@@ -134,43 +116,26 @@ __device__ __forceinline__ void codes(const int8_t* q, int i, int (&v)[2]) { __b
 
 // Sums of N values over the wave, N a power of two up to 8: lane l ends with sum l / (32 / N)
 template <int OFFSET, int COUNT>
-__device__ __forceinline__ void scatter_level(float* s, int lane)
+__device__ __forceinline__ float scatter_sum(float* s, int lane)
 {
-    const bool upper = (lane & OFFSET) != 0;
-    #pragma unroll
-    for (int i = 0; i < COUNT / 2; ++i)
+    if constexpr (OFFSET == 0) return s[0];
+    else if constexpr (COUNT == 1)
     {
-        const float mine = upper ? s[COUNT / 2 + i] : s[i];
-        const float theirs = upper ? s[i] : s[COUNT / 2 + i];
-        s[i] = mine + hc_xor<OFFSET>(theirs);
-    }
-}
-
-template <int N>
-__device__ __forceinline__ float scatter_sum(float (&s)[N], int lane)
-{
-    static_assert(N == 2 || N == 4 || N == 8);
-    if constexpr (N == 8)
-    {
-        scatter_level<16, 8>(s, lane);
-        scatter_level<8, 4>(s, lane);
-        scatter_level<4, 2>(s, lane);
-    }
-    else if constexpr (N == 4)
-    {
-        scatter_level<16, 4>(s, lane);
-        scatter_level<8, 2>(s, lane);
-        s[0] += hc_xor<4>(s[0]);
+        s[0] += hc_xor<OFFSET>(s[0]);
+        return scatter_sum<OFFSET / 2, 1>(s, lane);
     }
     else
     {
-        scatter_level<16, 2>(s, lane);
-        s[0] += hc_xor<8>(s[0]);
-        s[0] += hc_xor<4>(s[0]);
+        const bool upper = (lane & OFFSET) != 0;
+        #pragma unroll
+        for (int i = 0; i < COUNT / 2; ++i)
+        {
+            const float mine = upper ? s[COUNT / 2 + i] : s[i];
+            const float theirs = upper ? s[i] : s[COUNT / 2 + i];
+            s[i] = mine + hc_xor<OFFSET>(theirs);
+        }
+        return scatter_sum<OFFSET / 2, COUNT / 2>(s, lane);
     }
-    s[0] += hc_xor<2>(s[0]);
-    s[0] += hc_xor<1>(s[0]);
-    return s[0];
 }
 
 template <int R, unsigned D, unsigned LR>
@@ -233,7 +198,7 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
         float ss = 0.0f;
         #pragma unroll
         for (unsigned c = 0; c < HELD; ++c) ss = fmaf(r[c], r[c], ss);
-        ss = wave_sum(ss);
+        ss = hc_warp_sum_lane0(ss);
         __syncthreads();
         if (lane == 0) shared[wave] = ss;
         __syncthreads();
@@ -297,7 +262,7 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
                 for (int j = first; j < first + 4; ++j)
                     if (j + AHEAD < STEPS) load(j + AHEAD);
             }
-            sum = wave_sum(sum);
+            sum = hc_warp_sum_lane0(sum);
             if (lane == 0) st->down[row] = sum;
         }
         else
@@ -347,7 +312,7 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
             #pragma unroll
             for (int t = 0; t < R; ++t)
             {
-                sum[t] = wave_sum(sum[t]);
+                sum[t] = hc_warp_sum_lane0(sum[t]);
                 if (lane == 0) st->down[t * LR + row] = sum[t];
             }
         }
@@ -357,10 +322,9 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
     // SiLU into shared memory, then 32 rows of the up projection for each stream (16 to a wave) and, a row of x to a wave,
     // the gated mean of the streams and the inject sums. A unit loads its weights as soon as it is taken
     constexpr int AHEAD = R <= 4 ? 16 : 8;
-    bool lo_ready = false, took_unit = false;
+    bool lo_ready = false;
     for (unsigned unit; (unit = take(&st->taken[2], &item)) < UNITS;)
     {
-        took_unit = true;
         // Four lanes to a block; past eight blocks (rank 320: two more) the first lanes take the remaining ones too
         constexpr bool SECOND = LR_BLOCKS > 8;
         const int kb0 = lane / 4, kq = (lane % 4) * 2;
@@ -447,12 +411,12 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
                 }
                 if constexpr (R == 1)
                 {
-                    const float v = wave_sum(sum[0]);
+                    const float v = hc_warp_sum_lane0(sum[0]);
                     if (lane == 0) gate_s[0][s][e0 + r0 + r] = v;
                 }
                 else
                 {
-                    const float v = scatter_sum(sum, lane);
+                    const float v = scatter_sum<16, NS>(sum, lane);
                     const int t = lane / (32 / NS);
                     if (lane % (32 / NS) == 0 && t < R) gate_s[t][s][e0 + r0 + r] = v;
                 }
@@ -473,7 +437,7 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
                     float d = 0.0f;
                     #pragma unroll
                     for (unsigned q = 0; q < H; ++q) d = fmaf(wi[o][q], x[q], d);
-                    d = wave_sum(d);
+                    d = hc_warp_sum_lane0(d);
                     if (lane == 0) st->dots[(wave * H + o) * UNITS + unit] = d;
                 }
             }
@@ -502,28 +466,6 @@ __global__ __launch_bounds__(THREADS) void gr_mix_q8_kernel(Args a, State* st)
             for (unsigned p = 0; p < HELD; ++p) v += shared[threadIdx.x * HELD + p];
             a.post[threadIdx.x] = 2.0f * sigmoid(v * (1.0f / H));
         }
-    }
-
-    // Blocks without a unit would idle through the up projection, which reads nothing from DRAM any more: once the down
-    // projection is done they bring the head of the next kernel's weights into the cache
-    if (!took_unit && a.next_bytes)
-    {
-        wait_for(&st->done[1], TILES);
-        constexpr unsigned CHUNK = THREADS * 16 * 4;
-        const uint4* next = (const uint4*) a.next;
-        unsigned acc = 0;
-        for (unsigned chunk; (chunk = take(&st->taken[3], &item)) * CHUNK < a.next_bytes;)
-        {
-            #pragma unroll
-            for (unsigned j = 0; j < 4; ++j)
-            {
-                const size_t i = (size_t) chunk * (CHUNK / 16) + j * THREADS + threadIdx.x;
-                if (i * 16 >= a.next_bytes) continue;
-                const uint4 v = next[i];
-                acc ^= v.x ^ v.y ^ v.z ^ v.w;
-            }
-        }
-        asm volatile("" : : "v"(acc));
     }
 
     if (finish(&st->exited, gridDim.x))
@@ -570,7 +512,7 @@ Scratch scratch(int device)
 bool gr_mix_q8_supported(int device, int64_t hidden, int64_t rank)
 {
     return ((hidden == 2048 && rank == 256) || (hidden == 2560 && rank == 320))
-        && !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
+        && supported(device);
 }
 
 void gr_mix_q8
@@ -584,8 +526,7 @@ void gr_mix_q8
     c10::optional<at::Tensor> post,             // (R, H) float out, with inject
     at::Tensor mixed,                           // (R, D) half out
     const c10::optional<at::Tensor>& y_prev,    // (R, D) float or half: deferred hc_apply y
-    const c10::optional<at::Tensor>& post_prev, // (R, H) float: its gates
-    const c10::optional<at::Tensor>& next       // weights the next kernel reads first
+    const c10::optional<at::Tensor>& post_prev  // (R, H) float: its gates
 )
 {
     TORCH_CHECK_DTYPE(streams, kFloat);
@@ -595,7 +536,6 @@ void gr_mix_q8
     TORCH_CHECK_DTYPE(mixed, kHalf);
     TORCH_CHECK(streams.dim() == 3 && streams.size(1) == H, "gr_mix_q8: streams shape");
     const int64_t R = streams.size(0), D = streams.size(2), LR = down.size(0);
-    const auto dense = [](const at::Tensor& t, int64_t numel) { return t.is_cuda() && t.is_contiguous() && t.numel() == numel; };
     TORCH_CHECK(R <= MAX_R && gr_mix_q8_supported(streams.device().index(), D, LR), "gr_mix_q8: unsupported shape or device");
     TORCH_CHECK(dense(streams, R * H * D) && dense(down, LR * H * D / 32 * 34) && dense(up, LR * H * D / 32 * 34) &&
                 dense(norm_w, H * D) && dense(mixed, R * D), "gr_mix_q8: bad operands");
@@ -631,11 +571,6 @@ void gr_mix_q8
         a.y_prev = y_prev->data_ptr();
         a.post_prev = (const float*) post_prev->data_ptr();
         a.y_half = y_prev->dtype() == at::kHalf;
-    }
-    if (next)
-    {
-        a.next = next->data_ptr();
-        a.next_bytes = std::min((size_t) next->nbytes(), (size_t) 1 << 20) / 16 * 16;
     }
     const WeightsRange read[] = {{down.data_ptr(), down.nbytes()}, {up.data_ptr(), up.nbytes()}, {inject ? inject->data_ptr() : nullptr, inject ? inject->nbytes() : 0}};
     a.mark = weights_ahead_read(streams.device().index(), read, inject ? 3 : 2);

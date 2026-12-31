@@ -132,7 +132,7 @@ at::Tensor pinned_cuda_view(const at::Tensor& t, int64_t device)
         .make_tensor();
 }
 
-bool host_wait(const std::function<bool()>& written, int patience)
+void host_wait(const std::function<bool()>& written, int patience)
 {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(patience);
     while (!written())
@@ -143,15 +143,13 @@ bool host_wait(const std::function<bool()>& written, int patience)
         consume_error(cr);
         TORCH_CHECK(cr == cudaSuccess, "cudaStreamSynchronize failed: ", cudaGetErrorString(cr));
         TORCH_CHECK(written(), "host_wait: the stream ended without the results");
-        return true;
     }
-    return false;
 }
 
-bool host_wait_values(const at::Tensor& t, int64_t pending, int patience)
+void host_wait_values(const at::Tensor& t, int64_t pending, int patience)
 {
     TORCH_CHECK(t.device().is_cpu() && t.dtype() == at::kLong && t.is_contiguous(), "host_wait_values: contiguous int64 in host memory expected");
     const volatile int64_t* v = (const volatile int64_t*) t.data_ptr();
     const int64_t n = t.numel();
-    return host_wait([=] { for (int64_t i = n - 1; i >= 0; --i) if (v[i] == pending) return false; return true; }, patience);
+    host_wait([=] { for (int64_t i = n - 1; i >= 0; --i) if (v[i] == pending) return false; return true; }, patience);
 }

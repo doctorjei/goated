@@ -42,10 +42,6 @@ void qsa_attend
     at::Tensor out
 );
 
-// Whether decode steps use qsa_attend_rows: on by default, off with EXL3_QSA_ROWS=0. Setting it returns the previous state
-bool qsa_rows_enabled();
-bool qsa_rows_enable(bool on);
-
 void qsa_attend_rows
 (
     const at::Tensor& q,

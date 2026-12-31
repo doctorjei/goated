@@ -40,9 +40,6 @@ struct Exl3GroupConv
     int from = 0;
 };
 
-// Switches the launches on or off; returns what was set before
-bool exl3_group_enable(bool on);
-
 // Whether the matrices can go into one launch
 bool exl3_group_fits(int device, int rows, int cols, const Exl3GroupMatrix* m, int count, int K, int cb);
 
@@ -63,21 +60,12 @@ bool exl3_group_launch
     cudaStream_t stream
 );
 
-// For tests: matrices as lists of tensors
-bool exl3_group_gemm
-(
-    const at::Tensor& x,
-    const c10::optional<at::Tensor>& gate,
-    const std::vector<at::Tensor>& trellis,
-    const std::vector<at::Tensor>& suh,
-    const std::vector<at::Tensor>& svh,
-    std::vector<at::Tensor> out,
-    const std::vector<int64_t>& conv_channel,
-    const c10::optional<at::Tensor>& conv_state,
-    const c10::optional<at::Tensor>& conv_slot,
-    const c10::optional<at::Tensor>& conv_weight,
-    const c10::optional<at::Tensor>& conv_bias,
-    const c10::optional<at::Tensor>& conv_out,
-    bool conv_history,
-    int chunk                                   // the first matrix's outputs go to the first two tensors in turn, 0: no
-);
+namespace exl3_group
+{
+
+// Partial sums and arrival counters (zero between launches), for the launches of a stream
+struct Scratch { float* partials; unsigned* counters; };
+constexpr size_t PARTIALS = 1 << 20, COUNTERS = 1 << 13;
+Scratch scratch(int device, cudaStream_t stream);
+
+}  // namespace exl3_group

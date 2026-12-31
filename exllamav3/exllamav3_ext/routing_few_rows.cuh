@@ -99,14 +99,11 @@ __device__ __forceinline__ void routing_std_select(const float* logits, int* ind
     }
 }
 
-// Softmax routing of a few rows in one launch: the last block to arrive selects from the finished products as
-// routing_std_topk_kernel does, one warp to a row of x. The counter resets itself. gate_t may have rows past the experts'
+// Softmax routing of a few rows by blocks 0 .. blocks - 1: the last one to arrive selects from the finished products as
+// routing_std_topk_kernel does, one warp to a row of x, and resets the counter. gate_t may have rows past the experts'
 // (the gate of a shared expert); their products are only stored
-__device__ unsigned int g_routing_std_fused_counter;
-
 template <int M, int COLS>
-__global__ __launch_bounds__(RGF_WARPS * 32)
-void routing_std_fused_kernel
+__device__ __forceinline__ void routing_std_fused_block
 (
     const half* __restrict__ x,         // (M, k)
     const half* __restrict__ gate_t,    // (rows, k)
@@ -115,22 +112,44 @@ void routing_std_fused_kernel
     float* __restrict__ topk_weights,   // (M, K)
     const int rows,
     const int num_experts,
-    const int K
+    const int K,
+    unsigned int* counter,
+    const int block,
+    const unsigned int blocks
 )
 {
     static_assert(M <= RGF_WARPS);
     __shared__ bool sh_last;
     const int warp = threadIdx.x / 32;
-    few_rows_dot<M, COLS>(x, gate_t, scores, rows, blockIdx.x * RGF_WARPS);
+    few_rows_dot<M, COLS>(x, gate_t, scores, rows, block * RGF_WARPS);
 
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) sh_last = atomicAdd(&g_routing_std_fused_counter, 1u) == gridDim.x - 1;
+    if (threadIdx.x == 0) sh_last = atomicAdd(counter, 1u) == blocks - 1;
     __syncthreads();
     if (!sh_last) return;
     __threadfence();
-    if (threadIdx.x == 0) g_routing_std_fused_counter = 0u;
+    if (threadIdx.x == 0) *counter = 0u;
     if (warp < M) routing_std_select(scores + warp * rows, topk_indices + warp * K, topk_weights + warp * K, num_experts, K);
+}
+
+__device__ unsigned int g_routing_std_fused_counter;
+
+template <int M, int COLS>
+__global__ __launch_bounds__(RGF_WARPS * 32)
+void routing_std_fused_kernel
+(
+    const half* __restrict__ x,
+    const half* __restrict__ gate_t,
+    float* __restrict__ scores,
+    int* __restrict__ topk_indices,
+    float* __restrict__ topk_weights,
+    const int rows,
+    const int num_experts,
+    const int K
+)
+{
+    routing_std_fused_block<M, COLS>(x, gate_t, scores, topk_indices, topk_weights, rows, num_experts, K, &g_routing_std_fused_counter, blockIdx.x, gridDim.x);
 }
 
 template <int M, int COLS>
@@ -188,7 +207,6 @@ bool routing_std_fused_fits(int64_t m, int64_t k, int64_t num_experts, int64_t K
 {
     return few_rows_gemm_fits(m, k) && num_experts <= MAX_NUM_EXPERTS && K >= 1 && K <= MAX_K && K <= num_experts;
 }
-
 
 /*
 Softmax routing of up to 8 rows (routing_std_fused_fits)

@@ -35,6 +35,19 @@ __device__ __forceinline__ float hc_xor(float v, unsigned mask = 0xffffffffu)
 
 #endif
 
+// hc_xor for the loops over offsets, which have to be unrolled: the offset picks the instruction
+__device__ __forceinline__ float hc_xor(float v, int offset)
+{
+    switch (offset)
+    {
+        case 1: return hc_xor<1>(v);
+        case 2: return hc_xor<2>(v);
+        case 4: return hc_xor<4>(v);
+        case 8: return hc_xor<8>(v);
+        default: return hc_xor<16>(v);
+    }
+}
+
 // Butterfly trees over lane offsets O, 2O, ... below END (the unrolled loops of the sinkhorn: row sums over
 // offsets 1 .. H / 2, column sums over H .. H * H / 2)
 template <int O, int END>

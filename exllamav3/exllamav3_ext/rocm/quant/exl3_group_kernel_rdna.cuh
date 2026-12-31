@@ -629,11 +629,6 @@ static Split split_for(int size_n, int cols)
     return s;
 }
 
-// Partial sums and arrival counters (zero between launches), for the launches of a stream
-struct Scratch { float* partials; unsigned* counters; };
-constexpr size_t PARTIALS = 1 << 20, COUNTERS = 1 << 13;
-Scratch scratch(int device, cudaStream_t stream);
-
 struct Shape { int blocks, waves, per; size_t partials, counters; };
 
 static Shape shape_of(const Exl3GroupMatrix* m, int count, int cols)

@@ -78,8 +78,6 @@ struct NibbleOperands {
 template<std::uint32_t kId>
 struct Goat {
   static constexpr std::uint32_t kType = kId;
-  static constexpr bool kRotated = true;
-  static constexpr bool kInputSums = true;
   static constexpr int kBits = quant::FormatBits(kId);
   static constexpr int kCenter = 1 << (kBits - 1);
   static constexpr int kQuarter = 4 * kBits;  // bytes of 32 codes
@@ -139,46 +137,6 @@ struct Goat {
       scale = static_cast<float>(m[0]) * static_cast<float>(pair & 63u);
       bias = kCenter * scale -
              static_cast<float>(m[1]) * static_cast<float>(pair >> 6);
-    }
-  };
-
-  // The lane needs the scales of its two quarters of every block, and the bias
-  // of values 32q.. to 32q + 31.
-  // The mask in the constructor keeps q's range known to the compiler; without
-  // it, choosing the groups takes more registers and decode is 15% slower.
-  template<int NB>
-  struct Lane {
-    float lo[NB], hi[NB], bias[NB];
-    GoatCodes<kBits> c[NB];
-    int q;
-    __device__ __forceinline__ Lane(const Row<NB>& w, int quarter)
-        : q(quarter & 3) {
-#pragma unroll
-      for (int b = 0; b < NB; ++b) {
-        float unused;
-        w.Load(b, 16 * q / kGroup, lo[b], unused);
-        w.Load(b, (64 + 16 * q) / kGroup, hi[b], unused);
-        w.Load(b, 32 * q / kGroup, unused, bias[b]);
-      }
-#pragma unroll
-      for (int b = 0; b < NB; ++b)
-        c[b].template Load<true>(w.codes + b * (4 * kQuarter) + q * kQuarter);
-    }
-    __device__ __forceinline__ void Repeat() {
-#pragma unroll
-      for (int b = 0; b < NB; ++b)
-        c[b].Repeat();
-    }
-    __device__ __forceinline__ float Dot(const f16* xs,
-                                         const float* sums) const {
-      float acc = 0.0f;
-#pragma unroll
-      for (int b = 0; b < NB; ++b) {
-        acc +=
-            DotQuarter2<kCenter>(c[b].Nibbles(), xs + b * 128, q, lo[b], hi[b]);
-        acc = fmaf(sums[4 * b + q], bias[b], acc);
-      }
-      return acc;
     }
   };
 

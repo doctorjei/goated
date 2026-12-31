@@ -551,28 +551,6 @@ struct BC_Attention
         bool use_lora = true
     );
 
-    // run() for a caller that has released the GIL
-    void run_nogil
-    (
-        int bsz,
-        int q_len,
-        const at::Tensor& x,
-        at::Tensor& y,
-        const at::Tensor& cache_seqlens,
-        const at::Tensor& block_table,
-        int64_t position,
-        const c10::optional<at::Tensor>& positions,
-        const c10::optional<at::Tensor>& position_ids,
-        const c10::optional<at::Tensor>& inv_freq_override,
-        int regime,
-        int64_t t_total,
-        const c10::optional<at::Tensor>& xk,
-        const c10::optional<at::Tensor>& xv,
-        const c10::optional<at::Tensor>& conv_state,
-        const c10::optional<at::Tensor>& conv_slots,
-        const c10::optional<at::Tensor>& clip_positions,
-        bool use_lora
-    );
 
     void run_gr
     (

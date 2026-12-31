@@ -6,9 +6,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include "util.h"
 #include "util.cuh"
-#if defined(USE_ROCM)
-    #include "rocm/hc_dpp_rdna.cuh"
-#endif
+#include "hc_lanes.cuh"
 
 /*
 
@@ -41,24 +39,6 @@ __device__ __forceinline__ void q6k_store(float* p, float v) { *p = v; }
 #if defined(USE_ROCM)
     #include "rocm/q6k_wmma.cuh"
 #endif
-
-// __shfl_xor(v, o, 32) for a power of two o known at compile time once the loops are unrolled. ROCm's own is a round trip
-// through shared memory
-__device__ __forceinline__ float q6k_xor(float v, int o)
-{
-#if defined(USE_ROCM)
-    switch (o)
-    {
-        case 1: return hc_xor16<1>(v);
-        case 2: return hc_xor16<2>(v);
-        case 4: return hc_xor16<4>(v);
-        case 8: return hc_xor16<8>(v);
-        default: return hc_permlanex16(v);
-    }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, o, 32);
-#endif
-}
 
 // B: superblocks per row of W, M: rows of x
 template <int B, int M, typename TX, typename TY>
@@ -131,15 +111,15 @@ __global__ __launch_bounds__(Q6K_THREADS) void q6k_gemm_kernel
                     if (i >= h) continue;
                     const float keep = up ? acc[(i + h) * M + m] : acc[i * M + m];
                     const float give = up ? acc[i * M + m] : acc[(i + h) * M + m];
-                    acc[i * M + m] = keep + q6k_xor(give, h);
+                    acc[i * M + m] = keep + hc_xor(give, h);
                 }
         }
         #pragma unroll
         for (int m = 0; m < M; ++m)
         {
             float s = acc[m];
-            s += q6k_xor(s, 8);
-            s += q6k_xor(s, 16);
+            s += hc_xor<8>(s);
+            s += hc_xor<16>(s);
             if (lane < 8) part[group][m * Q6K_OUTPUTS + g + lane] = s;
         }
     }
@@ -192,7 +172,7 @@ void gguf_q6k_gemm(const at::Tensor& w, const at::Tensor& x, at::Tensor y)
     const at::cuda::OptionalCUDAGuard device_guard(w.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 #if defined(USE_ROCM)
-    if (q6k_rdna::supported(w.device().index()))
+    if (rdna3::supported(w.device().index()))
     {
         if (xf && yf)  q6k_rdna::run<float, float>(w, x, y, stream);
         else if (xf)   q6k_rdna::run<float, half>(w, x, y, stream);

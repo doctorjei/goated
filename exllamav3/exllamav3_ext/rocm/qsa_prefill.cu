@@ -5,15 +5,11 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <mutex>
-#include <utility>
 #include "../util.h"
 #include "../util.cuh"
 #include "../hc_lanes.cuh"
-#include "rdna_wmma.cuh"
+#include "rdna3.cuh"
+#include "quant/exl3_group_rdna.cuh"
 
 // Sparse attention of Qwen4 (modules/qsa_indexer.py) for prompt passes on the matrix cores of RDNA3, in two launches.
 //
@@ -28,6 +24,8 @@
 namespace
 {
 
+using namespace rdna3;
+
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int RATIO = 4;                        // tokens of a selection block
@@ -37,20 +35,11 @@ constexpr int INDEX_HEADS = 4;
 constexpr int INDEX_DIM = 128;
 constexpr int KV_HEADS = 2;
 constexpr int DIM = 256;                        // of a head
+constexpr int GQA = 8;                          // heads to a key head
+constexpr int HEADS = KV_HEADS * GQA;
+constexpr int GROUP = 4;                        // tokens that share a list in a prompt pass
 
 template <int QUERIES> constexpr int LIST = QUERIES * TOP + 4;      // blocks of a list; the last tokens' own come on top
-
-// Orders LDS alone: __syncthreads would also drain the loads in flight for the next step
-__device__ __forceinline__ __attribute__((convergent)) void lds_barrier()
-{
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    asm volatile("" ::: "memory");
-}
-
-// 16 bytes on their way through registers. uint4 is a struct: the compiler leaves one in memory that is only copied
-typedef uint32_t quad __attribute__((ext_vector_type(4)));
-typedef float float4_v __attribute__((ext_vector_type(4)));
 
 // Product of 16x16x16: element i of lane l is row 2 * i + l / 16 of x, which has a row to a lane, times the lane's own y
 __device__ __forceinline__ float8_t wmma(half16_t x, half16_t y, float8_t sum)
@@ -58,32 +47,10 @@ __device__ __forceinline__ float8_t wmma(half16_t x, half16_t y, float8_t sum)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, sum);
 }
 
-__device__ __forceinline__ half16_t fragment(quad a, quad b)
-{
-    const quad v[2] = { a, b };
-    half16_t r;
-    __builtin_memcpy(&r, v, sizeof(r));
-    return r;
-}
-
-__device__ __forceinline__ half16_t lds_fragment(const half* p)
-{
-    return fragment(((const quad*) p)[0], ((const quad*) p)[1]);
-}
-
 __device__ __forceinline__ uint32_t ballot(bool v) { return __builtin_amdgcn_ballot_w32(v); }
 __device__ __forceinline__ int lanes_before(uint32_t mask) { return __builtin_amdgcn_mbcnt_lo(mask, 0); }
 __device__ __forceinline__ float relu(float v) { return __builtin_fmaxf(v, 0.0f); }
 __device__ __forceinline__ float exp_fast(float v) { return __builtin_amdgcn_exp2f(v * 1.44269504f); }
-
-__device__ __forceinline__ uint32_t narrow(float x, float y)
-{
-    typedef _Float16 half2_v __attribute__((ext_vector_type(2)));
-    half2_v v;
-    v.x = (_Float16) x;
-    v.y = (_Float16) y;
-    return __builtin_bit_cast(uint32_t, v);
-}
 
 // Four values with an index that is not a constant, by selects: an array would end up in memory
 typedef int int4_v __attribute__((ext_vector_type(4)));
@@ -396,36 +363,16 @@ __global__ __launch_bounds__(THREADS) void select_kernel(const Selection a)
 namespace
 {
 
-template <int QUERIES>
-void launch_select(const Selection& a, cudaStream_t stream)
+void check_operands(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const c10::optional<at::Tensor>& gate, const at::Tensor& out)
 {
-    select_kernel<QUERIES><<<(a.tokens + BLOCK_TOKENS - 1) / BLOCK_TOKENS, THREADS, 0, stream>>>(a);
+    const int64_t numel = q.size(0) * HEADS * DIM;
+    TORCH_CHECK_DTYPE(q, kHalf);
+    TORCH_CHECK_DTYPE(k, kHalf);
+    TORCH_CHECK_DTYPE(v, kHalf);
+    TORCH_CHECK_DTYPE(out, kHalf);
+    TORCH_CHECK(numel && dense(q, numel) && dense(out, numel) && dense(k, k.numel()) && dense(v, v.numel()), "qsa_attend: bad operands");
+    if (gate) TORCH_CHECK(gate->scalar_type() == at::kHalf && dense(*gate, numel), "qsa_attend: bad gate");
 }
-
-template <int QUERIES, int GQA>
-void launch_attend(const Attention& a, cudaStream_t stream)
-{
-    attend_kernel<QUERIES, GQA, false><<<(a.tokens + QUERIES - 1) / QUERIES * KV_HEADS, THREADS, 0, stream>>>(a);
-}
-
-// Of attend_kernel in decode steps. A stream runs one launch after the other
-struct Scratch { float* partials; unsigned* arrivals; };
-
-Scratch scratch(int device, cudaStream_t stream)
-{
-    static std::mutex mutex;
-    static auto* const all = new std::map<std::pair<int, cudaStream_t>, Scratch>();     // never freed: CUDA is gone at exit
-    const std::lock_guard<std::mutex> lock(mutex);
-    const auto found = all->find({ device, stream });
-    if (found != all->end()) return found->second;
-    Scratch s;
-    cuda_check(cudaMalloc((void**) &s.partials, (size_t) QSA_ATTEND_MAX_ROWS * KV_HEADS * SPLITS * PART * sizeof(float4)));
-    cuda_check(cudaMalloc((void**) &s.arrivals, QSA_ATTEND_MAX_ROWS * KV_HEADS * sizeof(unsigned)));
-    cuda_check(cudaMemsetAsync(s.arrivals, 0, QSA_ATTEND_MAX_ROWS * KV_HEADS * sizeof(unsigned), stream));
-    return (*all)[{ device, stream }] = s;
-}
-
-bool dense(const at::Tensor& t, int64_t numel) { return t.is_cuda() && t.is_contiguous() && t.numel() == numel; }
 
 }  // namespace
 
@@ -442,9 +389,9 @@ bool qsa_prefill_supported
     int64_t page
 )
 {
-    return heads == 16 && kv_heads == KV_HEADS && head_dim == DIM && index_heads == INDEX_HEADS && index_dim == INDEX_DIM
+    return heads == HEADS && kv_heads == KV_HEADS && head_dim == DIM && index_heads == INDEX_HEADS && index_dim == INDEX_DIM
         && top_blocks == TOP && ratio == RATIO && page == PAGE_BLOCKS * RATIO
-        && !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
+        && supported(device);
 }
 
 void qsa_select
@@ -453,8 +400,8 @@ void qsa_select
     const at::Tensor& pooled,                   // (pages, 64, 128) half: indexer keys of the blocks
     const at::Tensor& table,                    // int: cache pages of the sequence
     int64_t pos0,                               // position of the first token
-    at::Tensor lists,                           // (tokens / group, 512 * group + 4) int: see Selection
-    at::Tensor counts                           // (tokens / group) int
+    at::Tensor lists,                           // (tokens / 4, 512 * 4 + 4) int: see Selection
+    at::Tensor counts                           // (tokens / 4) int
 )
 {
     TORCH_CHECK_DTYPE(q_idx, kHalf);
@@ -462,10 +409,9 @@ void qsa_select
     TORCH_CHECK_DTYPE(table, kInt);
     TORCH_CHECK_DTYPE(lists, kInt);
     TORCH_CHECK_DTYPE(counts, kInt);
-    const int64_t n = q_idx.size(0), group = (lists.size(-1) - 4) / TOP, groups = (n + group - 1) / group;
-    TORCH_CHECK(group == 4 || group == 8, "qsa_select: unsupported group");
-    TORCH_CHECK(n > 0 && dense(q_idx, n * INDEX_HEADS * INDEX_DIM) && dense(lists, groups * (group * TOP + 4)) &&
-                dense(counts, groups) && table.is_cuda() && table.is_contiguous() && pooled.is_cuda() && pooled.is_contiguous() &&
+    const int64_t n = q_idx.size(0), groups = (n + GROUP - 1) / GROUP;
+    TORCH_CHECK(n > 0 && dense(q_idx, n * INDEX_HEADS * INDEX_DIM) && dense(lists, groups * LIST<GROUP>) &&
+                dense(counts, groups) && dense(table, table.numel()) && dense(pooled, pooled.numel()) &&
                 pos0 >= 0 && table.numel() * (PAGE_BLOCKS * RATIO) >= pos0 + n, "qsa_select: bad operands");
     const at::cuda::OptionalCUDAGuard device_guard(q_idx.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
@@ -481,8 +427,7 @@ void qsa_select
     a.pages = (int) table.numel();
     a.pos0 = (int) pos0;
     a.tokens = (int) n;
-    if (group == 4) launch_select<4>(a, stream);
-    else launch_select<8>(a, stream);
+    select_kernel<GROUP><<<(int) ((n + BLOCK_TOKENS - 1) / BLOCK_TOKENS), THREADS, 0, stream>>>(a);
     cuda_check(cudaPeekAtLastError());
 }
 
@@ -499,17 +444,11 @@ void qsa_attend
     at::Tensor out                              // (tokens, heads, 256) half
 )
 {
-    TORCH_CHECK_DTYPE(q, kHalf);
-    TORCH_CHECK_DTYPE(k, kHalf);
-    TORCH_CHECK_DTYPE(v, kHalf);
+    check_operands(q, k, v, gate, out);
     TORCH_CHECK_DTYPE(lists, kInt);
     TORCH_CHECK_DTYPE(counts, kInt);
-    TORCH_CHECK_DTYPE(out, kHalf);
-    const int64_t n = q.size(0), heads = q.size(1), group = (lists.size(-1) - 4) / TOP, groups = (n + group - 1) / group;
-    TORCH_CHECK(heads == 16 && (group == 4 || group == 8), "qsa_attend: unsupported shape");
-    TORCH_CHECK(n > 0 && dense(q, n * heads * DIM) && dense(out, n * heads * DIM) && dense(lists, groups * (group * TOP + 4)) &&
-                dense(counts, groups) && k.is_cuda() && k.is_contiguous() && v.is_cuda() && v.is_contiguous(), "qsa_attend: bad operands");
-    if (gate) TORCH_CHECK(gate->scalar_type() == at::kHalf && dense(*gate, n * heads * DIM), "qsa_attend: bad gate");
+    const int64_t n = q.size(0), groups = (n + GROUP - 1) / GROUP;
+    TORCH_CHECK(dense(lists, groups * LIST<GROUP>) && dense(counts, groups), "qsa_attend: bad lists");
     const at::cuda::OptionalCUDAGuard device_guard(q.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     Attention a = {};
@@ -523,15 +462,9 @@ void qsa_attend
     a.pos0 = (int) pos0;
     a.tokens = (int) n;
     a.scale = (float) scale;
-    if (group == 4) launch_attend<4, 8>(a, stream);
-    else launch_attend<8, 8>(a, stream);
+    attend_kernel<GROUP, false><<<(int) groups * KV_HEADS, THREADS, 0, stream>>>(a);
     cuda_check(cudaPeekAtLastError());
 }
-
-static bool rows_enabled = [] { const char* e = std::getenv("EXL3_QSA_ROWS"); return !e || std::strcmp(e, "0"); }();
-
-bool qsa_rows_enabled() { return rows_enabled; }
-bool qsa_rows_enable(bool on) { return std::exchange(rows_enabled, on); }
 
 void qsa_attend_rows
 (
@@ -546,35 +479,29 @@ void qsa_attend_rows
     at::Tensor out                              // (tokens, heads, 256) half
 )
 {
-    TORCH_CHECK_DTYPE(q, kHalf);
-    TORCH_CHECK_DTYPE(k, kHalf);
-    TORCH_CHECK_DTYPE(v, kHalf);
+    check_operands(q, k, v, gate, out);
     TORCH_CHECK_DTYPE(chosen, kInt);
     TORCH_CHECK_DTYPE(table, kInt);
-    TORCH_CHECK_DTYPE(out, kHalf);
-    const int64_t n = q.size(0), heads = q.size(1);
-    TORCH_CHECK(heads == 16 && n > 0 && n <= QSA_ATTEND_MAX_ROWS, "qsa_attend_rows: unsupported shape");
-    TORCH_CHECK(dense(q, n * heads * DIM) && dense(out, n * heads * DIM) && dense(chosen, n * TOP) && table.is_cuda() &&
-                table.is_contiguous() && k.is_cuda() && k.is_contiguous() && v.is_cuda() && v.is_contiguous() && pos0 >= 0 &&
+    const int64_t n = q.size(0);
+    TORCH_CHECK(n <= QSA_ATTEND_MAX_ROWS && dense(chosen, n * TOP) && dense(table, table.numel()) && pos0 >= 0 &&
                 table.numel() * (PAGE_BLOCKS * RATIO) >= pos0 + n, "qsa_attend_rows: bad operands");
-    if (gate) TORCH_CHECK(gate->scalar_type() == at::kHalf && dense(*gate, n * heads * DIM), "qsa_attend_rows: bad gate");
     const at::cuda::OptionalCUDAGuard device_guard(q.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const Scratch w = scratch(q.device().index(), stream);
+    const exl3_group::Scratch w = exl3_group::scratch(q.device().index(), stream);
     Attention a = {};
     a.q = (const half*) q.data_ptr();
     a.k = (const half*) k.data_ptr();
     a.v = (const half*) v.data_ptr();
     a.chosen = (const int*) chosen.data_ptr();
     a.table = (const int*) table.data_ptr();
+    static_assert(QSA_ATTEND_MAX_ROWS * KV_HEADS * SPLITS * PART * 4 <= exl3_group::PARTIALS);
     a.partials = w.partials;
-    a.arrivals = w.arrivals;
-    a.per = TOP;
+    a.arrivals = w.counters;
     a.gate = gate ? (const half*) gate->data_ptr() : nullptr;
     a.out = (half*) out.data_ptr();
     a.pos0 = (int) pos0;
     a.tokens = (int) n;
     a.scale = (float) scale;
-    attend_kernel<1, 8, true><<<(int) n * KV_HEADS * SPLITS, THREADS, 0, stream>>>(a);
+    attend_kernel<1, true><<<(int) n * KV_HEADS * SPLITS, THREADS, 0, stream>>>(a);
     cuda_check(cudaPeekAtLastError());
 }

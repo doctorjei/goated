@@ -597,11 +597,13 @@ void ple_forward_streams_decode
 
     if (step)
     {
-        const auto launch_step = [&] (auto tag_w, auto tag_s)
+        const auto launch_step = [&] (auto tag_w)
         {
             using wt = decltype(tag_w);
-            ple_decode_step_kernel<wt, decltype(tag_s)::value><<<(unsigned int) H, (unsigned int) (D / 4), 0, stream>>>
+            ple_decode_step_launch<wt, PLE_STEP_MAX>
             (
+                (int) S,
+                stream,
                 (float*) streams.data_ptr(),
                 (const half*) key_buf.data_ptr(),
                 (const half*) val_buf.data_ptr(),
@@ -621,22 +623,8 @@ void ple_forward_streams_decode
                 (float) keep_scale
             );
         };
-        const auto by_tokens = [&] (auto tag_w)
-        {
-            switch (S)
-            {
-                case 1: launch_step(tag_w, std::integral_constant<int, 1>{}); break;
-                case 2: launch_step(tag_w, std::integral_constant<int, 2>{}); break;
-                case 3: launch_step(tag_w, std::integral_constant<int, 3>{}); break;
-                case 4: launch_step(tag_w, std::integral_constant<int, 4>{}); break;
-                case 5: launch_step(tag_w, std::integral_constant<int, 5>{}); break;
-                case 6: launch_step(tag_w, std::integral_constant<int, 6>{}); break;
-                case 7: launch_step(tag_w, std::integral_constant<int, 7>{}); break;
-                default: launch_step(tag_w, std::integral_constant<int, 8>{});
-            }
-        };
-        if (w_dtype == at::kHalf) by_tokens(half{});
-        else                      by_tokens(ple_bfloat16{});
+        if (w_dtype == at::kHalf) launch_step(half{});
+        else                      launch_step(ple_bfloat16{});
         cuda_check(cudaPeekAtLastError());
         return;
     }

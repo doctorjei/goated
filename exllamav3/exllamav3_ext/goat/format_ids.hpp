@@ -3,18 +3,13 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
 
 namespace goat::quant {
 
 // GGUF tensor types of this project's formats: a code in the low byte and a
 // subcode in the high byte, whose high nibble is the bits per value and whose
-// low nibble is the log2 of the weights per group (0 without groups). A type
-// without a decoder is reserved, and files that use it are refused. A file
-// may also name each type it uses (tensor_format.hpp).
+// low nibble is the log2 of the weights per group (0 without groups).
 inline constexpr std::uint32_t kGoatStream = 128;  ///< Goat in slabs.
-inline constexpr std::uint32_t kGoatGroup = 129;   ///< Goat not in slabs.
-inline constexpr std::uint32_t kExl3 = 132;        ///< EXL3, mul1 codebook.
 
 [[nodiscard]] constexpr std::uint32_t FormatId(
     std::uint32_t code, std::uint32_t bits,
@@ -25,23 +20,6 @@ inline constexpr std::uint32_t kExl3 = 132;        ///< EXL3, mul1 codebook.
 /// The bits per value of type `id`.
 [[nodiscard]] constexpr std::uint32_t FormatBits(std::uint32_t id) noexcept {
   return id >> 12;
-}
-
-inline constexpr std::uint32_t kExl3b5 = FormatId(kExl3, 5);
-
-/// The name of type `id` (Goat4s7, Goat4g7, EXL3-5b), or empty when it has no
-/// subcode or another code.
-[[nodiscard]] inline std::string FormatIdName(std::uint32_t id) {
-  const std::uint32_t code = id & 0xFF;
-  const std::string bits = std::to_string(FormatBits(id));
-  const std::string group = std::to_string(id >> 8 & 0xF);
-  if (id >> 8 == 0 || id >> 16 != 0)
-    return {};
-  if (code == kGoatStream)
-    return "Goat" + bits + "s" + group;
-  if (code == kGoatGroup)
-    return "Goat" + bits + "g" + group;
-  return code == kExl3 ? "EXL3-" + bits + "b" : std::string{};
 }
 
 }  // namespace goat::quant

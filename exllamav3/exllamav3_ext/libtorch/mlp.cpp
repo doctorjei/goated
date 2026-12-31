@@ -40,13 +40,9 @@ void BC_GatedMLP::run_bszN_gr
         first.add(*gate, gate_out);
         first.add(*up, up_out);
         second.add(*down, d);
-        if (second.fits && gu_n.dtype() == at::kFloat && first.launch(x))
+        if (gu_n.dtype() == at::kFloat && second.fits_rows(num_tokens, (int) up_out.size(-1), x.device().index()) && first.launch(x))
         {
-            if (!second.launch(up_out, &gate_out))
-            {
-                silu_mul_gr(gate_out.unsqueeze(0), up_out.unsqueeze(0), a_n, act_limit, nullptr);
-                exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, nullptr);
-            }
+            TORCH_CHECK(second.launch(up_out, &gate_out), "BC_GatedMLP: a launch that fits failed");
             return;
         }
     }

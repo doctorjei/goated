@@ -20,7 +20,7 @@ at::Tensor pinned_cuda_view(const at::Tensor& t, int64_t device);
 
 // Waits for results that a kernel on the current stream writes to pinned memory itself, by watching for them: written() says
 // whether they are all there. The host sees them sooner than any event, but nothing promises that before the stream is
-// synchronized, which is what happens after `patience` ms (true is returned then)
-bool host_wait(const std::function<bool()>& written, int patience);
+// synchronized, which is what happens after `patience` ms
+void host_wait(const std::function<bool()>& written, int patience);
 // The same for an int64 tensor whose every value `pending` the kernel replaces
-bool host_wait_values(const at::Tensor& t, int64_t pending, int patience);
+void host_wait_values(const at::Tensor& t, int64_t pending, int patience);

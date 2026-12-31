@@ -11,7 +11,7 @@
 namespace goat {
 
 /// Routed experts in the formats of expert_formats.cuh, rotated ones
-/// (i4r_rotation.hpp) included, for a batch of tokens: one launch for gate and
+/// (goat_format.hpp) included, for a batch of tokens: one launch for gate and
 /// up of every selected expert, one for down with the weighted combine and the
 /// gated shared expert. Each expert is one slab, as the files hold them. Ids
 /// and weights are read on the device.
@@ -20,50 +20,34 @@ struct I4rExpertArgs {
   const std::uint8_t* up;    ///< [n_experts] slabs of [ff][hidden]
   const std::uint8_t* down;  ///< [n_experts] slabs of [hidden][ff]
   std::uint32_t n_experts;
-  /// The rotation's sign vectors; null for formats stored unrotated.
+  /// The rotation's sign vectors.
   const __half* su_experts;  ///< [hidden]
   const __half* sv_gate;     ///< [ff]
   const __half* sv_up;       ///< [ff]
   const __half* su_down;     ///< [ff]
   const __half* sv_down;     ///< [hidden]
-  const float* x;            ///< [n_tokens][hidden]
+  const __half* x_half;      ///< [n_tokens][hidden]
   const std::int32_t* ids;   ///< [n_tokens][used]
   const float* weights;      ///< [n_tokens][used]
-  const float* shared_out;   ///< [n_tokens][hidden]
+  const __half* shared_half; ///< [n_tokens][hidden]
   const float* shared_gate;  ///< pre-sigmoid, token t at t * stride
   std::uint32_t shared_gate_stride;
   float* gate_part;         ///< [n_tokens * used][ff]
-  float* up_part;           ///< [n_tokens * used][ff]
-  float* down_part;         ///< [n_tokens * used][hidden]
-  unsigned* up_counters;    ///< [n_tokens * used][ff / 128], zero
-  unsigned* down_counters;  ///< [n_tokens][hidden / 128], zero
   float* out;               ///< [n_tokens][hidden]
   __half* out_half{nullptr};  ///< F16 out for prompt passes, instead of it
   std::uint32_t hidden;
   std::uint32_t ff;
   std::uint32_t used;
   std::uint32_t n_tokens;
-  /// Prompt-pass scratch (I4rPromptBatch); null: every batch takes the
-  /// decode kernels.
+  /// More scratch of prompt passes (I4rPromptBatch).
+  __half* down_part;            ///< [n_tokens * used][hidden]
   std::int32_t* group_offsets;  ///< [n_experts + 1]
   std::int32_t* group_cursor;   ///< [n_experts]
   std::int32_t* group_slots;    ///< [n_tokens * used]
   int2* group_items;            ///< [I4rPromptItems(slots, n_experts)]
   std::int32_t* group_n_items;  ///< [1]
   __half* xr;                   ///< [n_tokens][hidden]
-  /// Prompt passes with f16 slot outputs (I4rRotatedSlots): down writes each
-  /// slot's output already rotated (sv_down * H), leaves the weighted sum and
-  /// the shared expert to the caller and skips its own combine.
-  bool rotated_slots{false};
-  /// F16 copy of x ([n_tokens][hidden]) for prompt passes; when set the input
-  /// rotation reads it instead of x (whose F32 rows the mixer may skip when
-  /// the epilogue is deferred). The tile kernels read no other.
-  const __half* x_half{nullptr};
-  std::size_t x_half_stride{0};  ///< halves between its rows
-  /// F16 shared_out; with x_half and it, decode batches take the tile kernels.
-  /// Prompt passes read it if set.
-  const __half* shared_half{nullptr};
-  /// Streamed experts (expert_stream::Store): device [n_experts] tables of
+  /// Streamed experts (GoatExpertStore): device [n_experts] tables of
   /// each expert's slab; null: expert e's slab is at base + e * slab bytes.
   const std::uint8_t* const* gate_table{nullptr};
   const std::uint8_t* const* up_table{nullptr};
@@ -73,15 +57,10 @@ struct I4rExpertArgs {
   std::uint32_t down_type{0};
 };
 
-/// Batches wider than verify take the prompt-pass kernels.
-[[nodiscard]] constexpr bool I4rPromptBatch(std::uint32_t n_tokens,
-                                            std::uint32_t used) {
-  return n_tokens > 32 || n_tokens * used > 256;
+/// Batches wider than a decode step take the prompt-pass kernels.
+[[nodiscard]] constexpr bool I4rPromptBatch(std::uint32_t n_tokens) {
+  return n_tokens > 8;
 }
-/// Whether I4rDown can leave rotated f16 slot outputs (rotated_slots) for a
-/// batch: prompt passes.
-[[nodiscard]] bool I4rRotatedSlots(std::uint32_t n_tokens, std::uint32_t used,
-                                   std::uint32_t hidden);
 /// Most prompt-pass work items a batch of `slots` can list.
 [[nodiscard]] constexpr std::uint32_t I4rPromptItems(std::uint32_t slots,
                                                      std::uint32_t n_experts) {
@@ -89,22 +68,13 @@ struct I4rExpertArgs {
 }
 
 /// Whether the kernels are built for experts of GGUF type `type`, this hidden
-/// size and this expert width.
+/// size, this expert width and `used` experts per token.
 [[nodiscard]] bool ExpertsSupported(std::uint32_t type, std::uint32_t hidden,
-                                    std::uint32_t ff);
+                                    std::uint32_t ff, std::uint32_t used);
 /// Leaves the down input of every slot in gate_part.
 [[nodiscard]] bool I4rGateUp(const I4rExpertArgs& a, cudaStream_t stream);
-/// Reads gate_part and shared_out; writes out.
+/// Reads gate_part and shared_half; writes out.
 [[nodiscard]] bool I4rDown(const I4rExpertArgs& a, cudaStream_t stream);
-
-/// Router near misses: out[t][i] = the expert ranked skip + i by
-/// router logit in row t (ties: lowest index), for i < count; -1 past the
-/// experts. Rows are `stride` floats; n_experts <= 1024.
-[[nodiscard]] bool RouterNearMisses(const float* logits, std::uint32_t stride,
-                                    std::uint32_t n_tokens,
-                                    std::uint32_t n_experts, std::uint32_t skip,
-                                    std::uint32_t count, std::int32_t* out,
-                                    cudaStream_t stream);
 
 }  // namespace goat
 

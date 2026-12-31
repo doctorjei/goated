@@ -39,12 +39,6 @@ bool weights_ahead_active(int device);
 // The weights of a pass are about to be freed
 void weights_ahead_drop(int64_t pass);
 
-// For tests: megabytes ahead, warps
-void weights_ahead_config(int megabytes, int warps);
-
-// For tests: chunks read, chunks skipped as their launch had started, warps that gave up waiting, launches, tables built
-void weights_ahead_stats(int device, int64_t (&s)[5]);
-
 #if defined(__HIPCC__)
 // First thing in the kernel; block: its number among the blocks that read
 __device__ __forceinline__ void weights_mark(const WeightsMark& m, int block)

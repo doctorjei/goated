@@ -42,11 +42,6 @@ _NO_BATCH_READBACK = False
 # Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
 _DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
 
-# Compiled drafting rounds launched ahead (Generator._draft_next), and greedy tokens of all positions in one launch
-# (Generator._launch_greedy)
-_DRAFT_ROUND = os.environ.get("EXL3_DRAFT_ROUND", "1") != "0"
-_GREEDY_ROWS = os.environ.get("EXL3_GREEDY_ROWS", "1") != "0"
-
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -1485,7 +1480,7 @@ class Generator:
     def _compiled_round(self, jobs: list):
         """The drafter's round as compiled calls (see DFlash2Round), when it has one and a single sequence is decoding"""
         make = getattr(self.draft_model, "compiled_round", None)
-        if not _DRAFT_ROUND or make is None or not self.draft_recurrent or self._sparse_flag:
+        if make is None or not self.draft_recurrent or self._sparse_flag:
             return None
         if len(jobs) != 1 or len(jobs[0].sequences) != 1 or jobs[0].recurrent_state is None:
             return None
@@ -1994,7 +1989,7 @@ class Generator:
     def _screening_head(self, jobs: list):
         """The output layer, when the next pass needs no more of it than the largest logit of every position and it can find
         those without computing all the others (LinearGGUF.screen)"""
-        if not _GREEDY_ROWS or _NO_BATCH_READBACK or self.solospec_draft or self.model.loaded_tp or len(jobs) != 1:
+        if _NO_BATCH_READBACK or self.solospec_draft or self.model.loaded_tp or len(jobs) != 1:
             return None
         job, lm = jobs[0], self.model.modules[self.model.logit_layer_idx]
         if (
@@ -2282,7 +2277,7 @@ class Generator:
             for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a == b: continue
                 token_logits = batch_logits[a:b, :, :]
-                if batch_size == 1 and _GREEDY_ROWS and self._launch_greedy(job, token_logits, pinned[:1], head):
+                if batch_size == 1 and self._launch_greedy(job, token_logits, pinned[:1], head):
                     greedy = pinned[:1]
                     job.rng.randint(0, (1 << 32) - 1)   # as receive_logits draws
                     launched.append((job, token_logits, (greedy, None, None, None)))
@@ -2359,7 +2354,7 @@ class Generator:
                 if not batchable:
                     continue
                 job_logits = batch_logits[a:b, :, :]
-                if batch_size == 1 and _GREEDY_ROWS and self._launch_greedy(job, job_logits, pinned_w[:1, :W], head):
+                if batch_size == 1 and self._launch_greedy(job, job_logits, pinned_w[:1, :W], head):
                     greedy = pinned_w[:1, :W]
                     staged_jobs[id(job)] = ([((greedy[:, i:i + 1], None, None, None), False) for i in range(W)], None)
                     continue

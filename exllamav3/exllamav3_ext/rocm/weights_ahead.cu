@@ -29,6 +29,8 @@ namespace
 
 constexpr int THREADS = 32;
 constexpr size_t CHUNK = 16 << 10;              // what a warp reads at a time
+constexpr int WINDOW = (12 << 20) / CHUNK;      // chunks ahead of the pass
+constexpr int WARPS = 16;
 constexpr int DEPTH = 4;                        // loads of 2 KB it has on their way: 16 warps with more slow the launches down
 constexpr unsigned STRIDE = 1u << 20;           // marks of a pass, more than it has chunks
 constexpr unsigned long long PATIENCE = 500000; // ticks of 10 ns
@@ -36,8 +38,6 @@ constexpr unsigned long long PATIENCE = 500000; // ticks of 10 ns
 struct Shared
 {
     unsigned position;                          // the last mark
-    unsigned pad[31];
-    unsigned stats[3];                          // chunks read and skipped, warps that gave up
 };
 
 struct Args
@@ -46,7 +46,6 @@ struct Args
     Shared* shared;
     unsigned base;                              // of the pass's marks
     int first, end;                             // chunks to read
-    int window;                                 // and how many of them ahead of the pass
 };
 
 // One value of every 64 bytes of a chunk, by loads that leave L2 alone (slc) but stay in the cache behind it. Up to DEPTH of a warp
@@ -80,7 +79,7 @@ __global__ __launch_bounds__(THREADS) void weights_ahead_kernel(Args a)
     const auto* chunks = (const __attribute__((address_space(4))) uint64_t*) a.chunks;
     int next_chunk = -1;
     uint64_t next_base = 0;
-    unsigned read = 0, skipped = 0, gave_up = 0;
+    bool gave_up = false;
     const auto position = [&]
     {
         return __builtin_amdgcn_readfirstlane((int) (__hip_atomic_load(&a.shared->position, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - a.base));
@@ -88,7 +87,7 @@ __global__ __launch_bounds__(THREADS) void weights_ahead_kernel(Args a)
     int at = position();
     for (int chunk = a.first + (int) blockIdx.x; chunk < a.end;)
     {
-        if (chunk >= MAX(at, 0) + a.window)
+        if (chunk >= MAX(at, 0) + WINDOW)
         {
             unsigned long long since = __builtin_readsteadycounter();
             do
@@ -100,9 +99,9 @@ __global__ __launch_bounds__(THREADS) void weights_ahead_kernel(Args a)
                     at = now;
                     since = __builtin_readsteadycounter();
                 }
-                else if (__builtin_readsteadycounter() - since > PATIENCE) gave_up = 1;
+                else if (__builtin_readsteadycounter() - since > PATIENCE) gave_up = true;
             }
-            while (!gave_up && chunk >= MAX(at, 0) + a.window);
+            while (!gave_up && chunk >= MAX(at, 0) + WINDOW);
             if (gave_up) break;
         }
         if (at > chunk)
@@ -110,7 +109,6 @@ __global__ __launch_bounds__(THREADS) void weights_ahead_kernel(Args a)
             // Its launch is under way: on to what comes after that
             const int behind = (at - chunk + W - 1) / W;
             chunk += behind * W;
-            skipped += behind;
             continue;
         }
         // Scalar loads do not wait for the others on their way. The next address comes while this chunk does
@@ -118,16 +116,9 @@ __global__ __launch_bounds__(THREADS) void weights_ahead_kernel(Args a)
         next_chunk = MIN(chunk + W, a.end - 1);
         next_base = chunks[next_chunk];
         at = (int) (read_chunk(base, &a.shared->position) - a.base);
-        ++read;
         chunk += W;
     }
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    if (threadIdx.x == 0)
-    {
-        atomicAdd(&a.shared->stats[0], read);
-        atomicAdd(&a.shared->stats[1], skipped);
-        atomicAdd(&a.shared->stats[2], gave_up);
-    }
 }
 
 struct Pass
@@ -142,7 +133,6 @@ struct Pass
     int tail = 0;
     std::pair<int64_t, unsigned> tail_of = {0, 0};      // pass and version
     unsigned table_version = 0;
-    int table_window = 0;
 };
 
 struct Device
@@ -155,14 +145,12 @@ struct Device
     Shared* shared = nullptr;
     std::pair<int64_t, unsigned> covered = {0, 0};      // the pass whose start the last launch has read, too
     int covered_chunks = 0;
-    int64_t launches = 0, tables = 0;
     int suits = -1;                                     // whether the reads are on by default, -1: not known yet
 };
 
 std::mutex mu;
 Device devices[32];
 int setting = [] { const char* e = std::getenv("EXL3_WEIGHTS_AHEAD"); return e && *e ? (int) (std::strcmp(e, "0") != 0) : -1; }();
-int window_chunks = (12 << 20) / CHUNK, warps = 16;
 
 void set_ranges(Pass& p)
 {
@@ -188,9 +176,9 @@ void build_table(Device& d, Pass& p)
 {
     const auto it = d.passes.find(p.next);
     const std::pair<int64_t, unsigned> tail_of = it == d.passes.end() ? std::make_pair((int64_t) 0, 0u) : std::make_pair(p.next, it->second.version);
-    if (p.table && p.table_version == p.version && p.tail_of == tail_of && p.table_window == window_chunks) return;
+    if (p.table && p.table_version == p.version && p.tail_of == tail_of) return;
     std::vector<uint64_t> all = p.chunks;
-    p.tail = tail_of.first ? (int) std::min(it->second.chunks.size(), (size_t) window_chunks) : 0;
+    p.tail = tail_of.first ? (int) std::min(it->second.chunks.size(), (size_t) WINDOW) : 0;
     if (p.tail) all.insert(all.end(), it->second.chunks.begin(), it->second.chunks.begin() + p.tail);
     cuda_check(cudaStreamSynchronize(d.stream));
     if (p.room < all.size())
@@ -202,13 +190,11 @@ void build_table(Device& d, Pass& p)
     cuda_check(cudaMemcpy(p.table, all.data(), all.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
     p.tail_of = tail_of;
     p.table_version = p.version;
-    p.table_window = window_chunks;
-    ++d.tables;
 }
 
 void launch(Device& d, int64_t id, Pass& p)
 {
-    if (p.chunks.empty() || p.chunks.size() + window_chunks >= STRIDE) return;
+    if (p.chunks.empty() || p.chunks.size() + WINDOW >= STRIDE) return;
     if (!d.shared)
     {
         cuda_check(cudaMalloc(&d.shared, sizeof(Shared)));
@@ -222,12 +208,10 @@ void launch(Device& d, int64_t id, Pass& p)
     a.base = d.base;
     a.first = d.covered == std::make_pair(id, p.version) ? d.covered_chunks : 0;
     a.end = (int) p.chunks.size() + p.tail;
-    a.window = window_chunks;
-    weights_ahead_kernel<<<warps, THREADS, 0, d.stream>>>(a);
+    weights_ahead_kernel<<<WARPS, THREADS, 0, d.stream>>>(a);
     cuda_check(cudaPeekAtLastError());
     d.covered = p.tail_of;
     d.covered_chunks = p.tail;
-    ++d.launches;
 }
 
 // By default for Strix Halo, whose last-level cache of 32 MB holds the window: where they were measured to help
@@ -319,28 +303,4 @@ void weights_ahead_drop(int64_t pass)
         for (auto& other : d.passes)
             if (other.second.next == pass) other.second.next = 0;
     }
-}
-
-void weights_ahead_config(int megabytes, int _warps)
-{
-    std::lock_guard<std::mutex> lock(mu);
-    window_chunks = (int) (((size_t) megabytes << 20) / CHUNK);
-    warps = _warps;
-    for (Device& d : devices) d.covered = {0, 0};
-}
-
-void weights_ahead_stats(int device, int64_t (&s)[5])
-{
-    std::lock_guard<std::mutex> lock(mu);
-    Device& d = devices[device];
-    for (int64_t& v : s) v = 0;
-    if (!d.shared) return;
-    const c10::cuda::CUDAGuard guard(device);
-    cuda_check(cudaStreamSynchronize(d.stream));
-    unsigned v[3];
-    cuda_check(cudaMemcpy(v, d.shared->stats, sizeof(v), cudaMemcpyDeviceToHost));
-    for (int i = 0; i < 3; ++i) s[i] = v[i];
-    s[3] = d.launches;
-    s[4] = d.tables;
-    cuda_check(cudaMemset(d.shared->stats, 0, sizeof(v)));
 }

@@ -7,6 +7,7 @@ import torch
 from ...ext import exllamav3_ext as ext
 from ...util.rope import RopeStyle
 from .. import Embedding, GatedMLP, RMSNorm, SlidingAttention
+from ...loader.gguf import Q6_K
 from ..embedding import TableEmbedding
 from ..linear import has_runtime_lora, runtime_lora_epoch
 from ..multilinear import MultiLinear
@@ -22,15 +23,12 @@ embedding table and head are kept in Q6_K blocks. Anything else runs the modules
 update_kv_from_target), which also run the first round of every sequence slot: they configure the attention kernels.
 """
 
-# Debug/A-B switches
+# Debug/A-B switch
 _round_enable = os.environ.get("EXL3_DFLASH2_ROUND", "1") != "0"
-_draft_vocab_enable = os.environ.get("EXL3_DRAFT_VOCAB", "1") != "0"
 
-# Bound of the screen that finds the candidates (ext.head_screen), 0: from all logits. With 3 deviations it misses about one
+# Bound of the screen that finds the candidates (ext.head_screen). With 3 deviations it misses about one
 # candidate in 5000, the least likely of its list: no harm to a draft, for a third of the full product's time
-_draft_screen_sigmas = float(os.environ.get("EXL3_DRAFT_SCREEN", "3"))
-
-Q6_K = 14
+DRAFT_SCREEN_SIGMAS = 3.0
 
 
 class DraftAhead:
@@ -65,8 +63,6 @@ class Unsupported(Exception):
 
 
 class DFlash2Round:
-
-    supported = True
 
     # Tokens the choice of head looks back over. A draft that can only name the frequent tokens reads a part of the head. That
     # pays while the text keeps to them: from an anchor among them, with at most one other token in this many
@@ -103,7 +99,7 @@ class DFlash2Round:
         need(selector.pred_codebook.dtype in (torch.half, torch.bfloat16))
         vocab = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
         self.prefix, self.tail = 0, vocab
-        frequent = getattr(target.config, "draft_vocab_size", 0) if _draft_vocab_enable else 0
+        frequent = getattr(target.config, "draft_vocab_size", 0)
         if frequent:
             special = set(tokenizer.extended_id_to_piece) | set(tokenizer.unspecial_id_to_piece)
             vocab = min(vocab, tokenizer.actual_vocab_size)
@@ -143,7 +139,6 @@ class DFlash2Round:
         for b in blocks:
             self.linears += [b.attn.q_proj, b.attn.k_proj, b.attn.v_proj, b.attn.o_proj, *b.mlp.gates, *b.mlp.ups, *b.mlp.downs]
         need(not has_runtime_lora(*self.linears))
-        self.lora_epoch = runtime_lora_epoch()
 
         # Keys of every layer, then values: the layout dflash2_ring_write takes
         self.kv = MultiLinear(dev, [m.k_proj for m in attns] + [m.v_proj for m in attns])
@@ -167,7 +162,6 @@ class DFlash2Round:
             head_sketch = screen[0],
             head_scratch = screen[1],
             scale = config.output_multiplier,
-            softcap = 0.0,
             gate_proj = plain(selector.hidden_proj),
             pred_codebook = selector.pred_codebook,
             succ_codebook = selector.succ_codebook,
@@ -197,7 +191,7 @@ class DFlash2Round:
         cache_pos = position - state.window_beg
         if cache_pos + self.rows > self.ring_rows:
             return None
-        ticket = self.bc.launch(recent[-1], cache_pos, position, self.block_tables[(state.slot,)], self.small_head(recent), _draft_screen_sigmas)
+        ticket = self.bc.launch(recent[-1], cache_pos, position, self.block_tables[(state.slot,)], self.small_head(recent), DRAFT_SCREEN_SIGMAS)
         return DraftAhead(self, state, position, 0, position, recent[-1], ticket)
 
 
@@ -224,15 +218,6 @@ class DFlash2Round:
         return not rare[-1] and sum(rare) <= 1
 
 
-class NoRound:
-    """In place of a round where the modules have to run"""
-
-    supported = False
-
-    def __init__(self):
-        self.lora_epoch = runtime_lora_epoch()
-
-
 def compiled_round(model, state, tokenizer) -> DFlash2Round | None:
     """The round for a drafter's window state, or None where the modules have to run. Built after they ran once"""
     if not _round_enable or not hasattr(ext, "BC_DFlash2Round") or state is None or state.exported:
@@ -242,11 +227,11 @@ def compiled_round(model, state, tokenizer) -> DFlash2Round | None:
         return None
     # Kept with the attention kernels it is built over, which go when the model unloads
     key = ("dflash2_round", id(state.cache.get_recurrent_layer((first.layer_idx, 0))))
-    rnd = first.bc_attn.get(key)
-    if rnd is None or rnd.lora_epoch != runtime_lora_epoch():
+    epoch, rnd = first.bc_attn.get(key, (None, None))
+    if epoch != runtime_lora_epoch():
         try:
             rnd = DFlash2Round(model, state, tokenizer)
         except (Unsupported, AssertionError):
-            rnd = NoRound()
-        first.bc_attn[key] = rnd
-    return rnd if rnd.supported and rnd.configured() else None
+            rnd = None
+        first.bc_attn[key] = runtime_lora_epoch(), rnd
+    return rnd if rnd is not None and rnd.configured() else None

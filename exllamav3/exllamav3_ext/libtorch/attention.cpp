@@ -1410,7 +1410,7 @@ void BC_Attention::run_gr
         bool attended = false;
 #if defined(USE_ROCM)
         // A few tokens of one sequence: straight from the chosen blocks to the gated output in one launch
-        if (qsa_rows_scale > 0.0f && !graph && !multirow && R <= QSA_ATTEND_MAX_ROWS && gate_mode != 1 && qsa_rows_enabled())
+        if (qsa_rows_scale > 0.0f && !graph && !multirow && R <= QSA_ATTEND_MAX_ROWS && gate_mode != 1)
         {
             const c10::optional<at::Tensor> gate = gate_mode >= 2 ? c10::optional<at::Tensor>(s.g2) : c10::nullopt;
             qsa_attend_rows(s.q.view({R, num_q_heads, head_dim}), cache_k, cache_v, s.qsa_pool_idx, block_table.select(0, 0),
@@ -1592,33 +1592,6 @@ void BC_Attention::run_gr
 }
 
 void BC_Attention::run
-(
-    int bsz,
-    int q_len,
-    const at::Tensor& x,
-    at::Tensor& y,
-    const at::Tensor& cache_seqlens,
-    const at::Tensor& block_table,
-    int64_t position,
-    const c10::optional<at::Tensor>& positions,
-    const c10::optional<at::Tensor>& position_ids,
-    const c10::optional<at::Tensor>& inv_freq_override,
-    int regime,
-    int64_t t_total,
-    const c10::optional<at::Tensor>& xk,
-    const c10::optional<at::Tensor>& xv,
-    const c10::optional<at::Tensor>& conv_state,
-    const c10::optional<at::Tensor>& conv_slots,
-    const c10::optional<at::Tensor>& clip_positions,
-    bool use_lora
-)
-{
-    py::gil_scoped_release release;
-    run_nogil(bsz, q_len, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
-              xk, xv, conv_state, conv_slots, clip_positions, use_lora);
-}
-
-void BC_Attention::run_nogil
 (
     int bsz,
     int q_len,

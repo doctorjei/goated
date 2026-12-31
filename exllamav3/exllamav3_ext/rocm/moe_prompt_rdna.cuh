@@ -10,10 +10,12 @@
 // Included by routing.cu.
 
 #include "../hc_lanes.cuh"
-#include "rdna_wmma.cuh"
+#include "rdna3.cuh"
 
 namespace moe_prompt_rdna
 {
+
+using namespace rdna3;
 
 constexpr int WARPS = 8;
 constexpr int THREADS = WARPS * 32;
@@ -23,23 +25,6 @@ constexpr int TILES = EXPERTS / 16;
 constexpr int WINDOW = 32;                      // columns staged at a time
 constexpr int STRIDE = WINDOW + 8;              // keeps the lanes of a fragment read on different LDS banks
 constexpr int PICK = 4;                         // tokens of a warp whose logits are in LDS at the same time
-
-typedef _Float16 half2_v __attribute__((ext_vector_type(2)));
-// uint4 is a struct: the compiler leaves one in memory that is only copied
-typedef uint32_t quad __attribute__((ext_vector_type(4)));
-
-// Takes a copy: __builtin_bit_cast of an element of a vector reads element 0, whichever it is given
-__device__ __forceinline__ half2_v as_half2(uint32_t v) { return __builtin_bit_cast(half2_v, v); }
-
-__device__ __forceinline__ half16_t lds_fragment(const half* p)
-{
-    quad v[2];
-    v[0] = ((const quad*) p)[0];
-    v[1] = ((const quad*) p)[1];
-    half16_t r;
-    __builtin_memcpy(&r, v, sizeof(r));
-    return r;
-}
 
 // warp_topk_shared and the softmax of routing_std_select, with the lanes' reductions in DPP
 __device__ __forceinline__ void select(const float* logits, int* experts, float* weights, int used)
@@ -150,9 +135,7 @@ __global__ __launch_bounds__(THREADS) void router_kernel
         g = dot(upper ? xn[3] : xn[2], gn[1], g);
         asm volatile("" : "+v"(g));             // summed before the next values load
         if (step + 1 < STEPS) fetch(step + 1);
-        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");      // LDS alone, not the loads in flight
-        __builtin_amdgcn_s_barrier();
-        asm volatile("" ::: "memory");
+        lds_barrier();
         #pragma unroll
         for (int k = 0; k < 2; ++k)
             #pragma unroll
@@ -193,7 +176,7 @@ __global__ __launch_bounds__(THREADS) void router_kernel
 bool routing_prompt_fits(int device, int64_t k, int64_t num_experts, int64_t used)
 {
     return k == 2048 && num_experts == moe_prompt_rdna::EXPERTS && used >= 1 && used <= 32
-        && !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
+        && rdna3::supported(device);
 }
 
 void routing_prompt
@@ -211,7 +194,6 @@ void routing_prompt
     TORCH_CHECK_DTYPE(experts, kInt);
     TORCH_CHECK_DTYPE(weights, kFloat);
     TORCH_CHECK_DTYPE(shared_gate, kFloat);
-    const auto dense = [](const at::Tensor& t, int64_t numel) { return t.is_cuda() && t.is_contiguous() && t.numel() == numel; };
     TORCH_CHECK(x.dim() == 2 && gates.dim() == 2 && experts.dim() == 2, "routing_prompt: expected matrices");
     const int64_t n = x.size(0), k = x.size(1), used = experts.size(1);
     TORCH_CHECK(n > 0 && routing_prompt_fits(x.device().index(), k, gates.size(0) - 1, used), "routing_prompt: unsupported shape");

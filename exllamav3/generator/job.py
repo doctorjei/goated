@@ -1545,21 +1545,10 @@ class Job:
                     # The page may be another job's, with its chunk still in flight
                     self.pipeline_flush()
                     page = seq.allocated_pages[p0]
-                    for c in caches:
-                        c.copy_page(
-                            c,
-                            best_match_page.page_index,
-                            page.page_index,
-                            best_match,
-                        )
-                    page.prev_hash = best_match_page.prev_hash
-                    page.salt_hash = best_match_page.salt_hash
-                    page.sequence[:, :best_match].copy_(prefill_ids[:, :best_match])
+                    self.pagetable.copy_start(best_match_page, page, best_match)
                     prefill_ids = prefill_ids[:, best_match:]
                     prefill_start += best_match
                     seq.kv_position += best_match
-                    page.kv_position = best_match
-                    page.can_revert = False
                     self.cached_tokens += best_match
                     progress += best_match
 
@@ -1853,7 +1842,7 @@ class Job:
                     self.last_recurrent_checkpoint_pos = self.recurrent_state.position
             if seq.tail is not None:
                 # The earlier page stays as it is, as other prompts may continue it too
-                self.pagetable.copy_start(seq.tail.page, seq.allocated_pages[seq.tail.pages])
+                self.pagetable.copy_start(seq.tail.page, seq.allocated_pages[seq.tail.pages], seq.tail.page.kv_position)
                 seq.tail.page.access_serial = self.pagetable.access_serial
                 self.cached_tokens += seq.tail.position - seq.tail.pages * PAGE_SIZE
             if seq.branch - seq.kv_position < MIN_CHECKPOINT_GAIN or len(self.sequences) > 1 or not self.rolls_checkpoint():

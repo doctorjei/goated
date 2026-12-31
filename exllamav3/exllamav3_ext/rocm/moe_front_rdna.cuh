@@ -6,9 +6,10 @@
 // softmax router (with the gate of the shared expert) next to gate and up projection of the shared expert, a gated SiLU MLP in
 // EXL3; then its down projection, which applies the activation to its input. The projections are those of
 // quant/exl3_group_rdna.cu.
-// Included by routing.cu after few_rows_dot and routing_std_select.
+// Included by routing.cu after routing_std_fused_block.
 
 #include "quant/exl3_group_kernel_rdna.cuh"
+#include "rdna3.cuh"
 #include <mutex>
 
 namespace moe_front_rdna
@@ -16,7 +17,6 @@ namespace moe_front_rdna
 
 constexpr int MAX_ROWS = EXL3_GROUP_MAX_ROWS;
 constexpr int THREADS = RGF_WARPS * 32;
-static_assert(MAX_ROWS <= RGF_WARPS);
 
 struct Router
 {
@@ -29,28 +29,14 @@ struct Router
     int rows, num_experts, used;
 };
 
-// Blocks of the projections first, then the router's as in routing_std_fused_kernel
+// Blocks of the projections first, then the router's
 template <int M, int COLS>
 __global__ __launch_bounds__(THREADS) void kernel(exl3_group::Plan g, Router r, int first)
 {
     extern __shared__ __align__(16) unsigned char shared[];
     if ((int) blockIdx.x < first) return exl3_group::run<5, M, false, false>(g, blockIdx.x, shared);
 
-    __shared__ bool last;
-    const int warp = threadIdx.x / 32;
-    few_rows_dot<M, COLS>(r.x, r.gates, r.scores, r.rows, (blockIdx.x - first) * RGF_WARPS);
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0)
-    {
-        last = atomicAdd(r.arrived, 1u) == gridDim.x - first - 1;
-        if (last) atomicExch(r.arrived, 0u);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    if (warp < M)
-        routing_std_select(r.scores + warp * r.rows, r.experts + warp * r.used, r.weights + warp * r.used, r.num_experts, r.used);
+    routing_std_fused_block<M, COLS>(r.x, r.gates, r.scores, r.experts, r.weights, r.rows, r.num_experts, r.used, r.arrived, blockIdx.x - first, gridDim.x - first);
 }
 
 template <int M, int COLS>
@@ -87,6 +73,8 @@ static Scratch scratch(int device, size_t width)
 
 struct Parts { Exl3GroupMatrix gu[2], down; int blocks; size_t shared; };
 
+static bool dense(const at::Tensor& t, int64_t numel, at::ScalarType type) { return rdna3::dense(t, numel) && t.dtype() == type; }
+
 // Gate, up and down as matrices of launches; false: no kernels for them
 static bool parts(int device, int64_t m, int64_t k, const std::array<at::Tensor, 3>& trellis, const std::array<at::Tensor, 3>& suh,
                   const std::array<at::Tensor, 3>& svh, Parts& p)
@@ -94,9 +82,8 @@ static bool parts(int device, int64_t m, int64_t k, const std::array<at::Tensor,
     const int64_t n = suh[2].numel();
     for (int i = 0; i < 3; ++i)
     {
-        const auto dense = [](const at::Tensor& t, int64_t numel) { return t.is_cuda() && t.is_contiguous() && t.numel() == numel && t.dtype() == at::kHalf; };
-        const bool codes = trellis[i].is_cuda() && trellis[i].is_contiguous() && (int64_t) trellis[i].nbytes() == k * n / 8 * 5;
-        if (!codes || !dense(suh[i], i < 2 ? k : n) || !dense(svh[i], i < 2 ? n : k)) return false;
+        const bool codes = rdna3::dense(trellis[i], trellis[i].numel()) && (int64_t) trellis[i].nbytes() == k * n / 8 * 5;
+        if (!codes || !dense(suh[i], i < 2 ? k : n, at::kHalf) || !dense(svh[i], i < 2 ? n : k, at::kHalf)) return false;
         Exl3GroupMatrix& w = i < 2 ? p.gu[i] : p.down;
         w = {trellis[i].data_ptr(), (const half*) suh[i].data_ptr(), (const half*) svh[i].data_ptr(), nullptr, (int) (i < 2 ? n : k), (int) (i < 2 ? n : k), i < 2};
     }
@@ -129,7 +116,6 @@ bool moe_front
     Parts p;
     if (m < 1 || m > MAX_ROWS || num_experts > MAX_NUM_EXPERTS || used < 1 || used > MAX_K || used > num_experts || !parts(device, m, k, trellis, suh, svh, p))
         return false;
-    const auto dense = [](const at::Tensor& t, int64_t numel, at::ScalarType type) { return t.is_cuda() && t.is_contiguous() && t.numel() == numel && t.dtype() == type; };
     TORCH_CHECK(rows >= num_experts && dense(x, m * k, at::kHalf) && dense(gates, rows * k, at::kHalf) && dense(scores, m * rows, at::kFloat) &&
                 dense(experts, m * used, at::kInt) && dense(weights, m * used, at::kFloat) && dense(y, m * k, at::kHalf), "moe_front: bad operands");
 

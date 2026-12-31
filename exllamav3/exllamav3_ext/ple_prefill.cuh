@@ -9,6 +9,18 @@
 // By the same identities as in decode the first one leaves a gate per token and stream, and the normed gated values as rows below
 // those of the conv state. The second runs the conv along the rows and adds the update into the streams
 
+// The gate of a token and stream and the reciprocal norm of its gated values, from the sums of key^2, query^2, their weighted
+// product and value^2
+__device__ __forceinline__ void ple_gate(const float (&sums)[4], const int D, const float rms_eps, const float gate_scale, float (&out)[2])
+{
+    const float g = sums[2] * (rsqrtf(sums[0] / (float) D + rms_eps) * rsqrtf(sums[1] / (float) D + rms_eps)) * gate_scale;
+    const float r = sqrtf(fmaxf(fabsf(g), 1e-6f));
+    const float ss = g > 0.0f ? r : (g < 0.0f ? -r : 0.0f);
+    const float gate = __fdividef(1.0f, 1.0f + __expf(-ss));
+    out[0] = gate;
+    out[1] = rsqrtf((gate * gate * sums[3]) / (float) D + rms_eps);
+}
+
 template <typename weight_t>
 __global__ __launch_bounds__(PLE_DEC_THREADS)
 void ple_prefill_gate_kernel
@@ -80,13 +92,8 @@ void ple_prefill_gate_kernel
             for (int w = 0; w < num_warps; ++w)
                 a[i] += s_sums[i][w];
         }
-        const float g = a[2] * (rsqrtf(a[0] / (float) D + rms_eps) * rsqrtf(a[1] / (float) D + rms_eps)) * gate_scale;
-        const float r = sqrtf(fmaxf(fabsf(g), 1e-6f));
-        const float ss = g > 0.0f ? r : (g < 0.0f ? -r : 0.0f);
-        const float gate = __fdividef(1.0f, 1.0f + __expf(-ss));
-        s_params[0] = gate;
-        s_params[1] = rsqrtf((gate * gate * a[3]) / (float) D + rms_eps);
-        gates[blockIdx.x] = gate;
+        ple_gate(a, D, rms_eps, gate_scale, s_params);
+        gates[blockIdx.x] = s_params[0];
     }
     __syncthreads();
 

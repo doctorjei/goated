@@ -205,8 +205,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gr_mix_q8_supported", &gr_mix_q8_supported, "gr_mix_q8_supported");
     m.def("gr_mix_q8", &gr_mix_q8, "gr_mix_q8",
           py::arg("streams"), py::arg("down"), py::arg("up"), py::arg("norm_w"), py::arg("inject"), py::arg("rms_eps"),
-          py::arg("post"), py::arg("mixed"), py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none(),
-          py::arg("next") = py::none());
+          py::arg("post"), py::arg("mixed"), py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
     m.def("gr_prefill_supported", &gr_prefill_supported, "gr_prefill_supported");
     m.def("gr_tile", &gr_tile, "gr_tile", py::arg("streams"), py::arg("tiles"), py::arg("rmr"), py::arg("rms_eps"));
     m.def("gr_untile", &gr_untile, "gr_untile",
@@ -380,10 +379,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("add_sigmoid_gate_proj", &add_sigmoid_gate_proj, "add_sigmoid_gate_proj");
     m.def("add", &add, "add");
 
-    m.def("goat_experts", &goat_experts, "goat_experts");
+    m.def("goat_experts", &goat_experts, "goat_experts",
+          py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("x"), py::arg("experts"),
+          py::arg("weights"), py::arg("shared"), py::arg("shared_gate"), py::arg("out"), py::arg("store") = nullptr, py::arg("layer") = 0);
     m.def("goat_moe", &goat_moe, "goat_moe",
-          py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("shared_expert"), py::arg("gates"),
-          py::arg("x"), py::arg("out"), py::arg("scratch"), py::arg("front"), py::arg("store") = nullptr, py::arg("layer") = 0);
+          py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("shared_expert"), py::arg("experts_per_token"),
+          py::arg("gates"), py::arg("x"), py::arg("out"), py::arg("store") = nullptr, py::arg("layer") = 0);
     py::class_<GoatExpertStore, std::shared_ptr<GoatExpertStore>>(m, "GoatExpertStore")
         .def(py::init<int, int64_t, int64_t, std::vector<std::vector<int64_t>>, int64_t, at::Tensor, int>(),
              py::arg("device"), py::arg("experts"), py::arg("experts_per_token"), py::arg("slab_bytes"), py::arg("cache_bytes"), py::arg("host"), py::arg("threads"))
@@ -400,7 +401,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("slabs"), py::arg("signs"), py::arg("gate_type"), py::arg("down_type"), py::arg("experts_per_token"), py::arg("gates"),
           py::arg("x"), py::arg("shared"), py::arg("out"), py::arg("store") = nullptr, py::arg("layer") = 0);
     m.def("goat_moe_prompt_fits", &goat_moe_prompt_fits, "goat_moe_prompt_fits");
-    m.def("goat_experts_scratch", &goat_experts_scratch, "goat_experts_scratch");
     m.def("goat_experts_supported", &goat_experts_supported, "goat_experts_supported");
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
@@ -422,20 +422,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("causal_conv1d_into_stack", &causal_conv1d_into_stack, "causal_conv1d_into_stack",
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg("push_slot"), py::arg("state_offset") = 0);
 #if defined(USE_ROCM)
-    m.def("exl3_group_enable", &exl3_group_enable, "exl3_group_enable");
-    m.def("exl3_group_gemm", &exl3_group_gemm, "exl3_group_gemm");
     m.def("weights_ahead_enable", &weights_ahead_enable, "weights_ahead_enable");
     m.def("weights_ahead_begin", &weights_ahead_begin, "weights_ahead_begin");
     m.def("weights_ahead_active", &weights_ahead_active, "weights_ahead_active");
     m.def("weights_ahead_drop", &weights_ahead_drop, "weights_ahead_drop");
-    m.def("weights_ahead_config", &weights_ahead_config, "weights_ahead_config",
-          py::arg("megabytes") = 12, py::arg("warps") = 16);
-    m.def("weights_ahead_stats", [](int device)
-    {
-        int64_t s[5];
-        weights_ahead_stats(device, s);
-        return std::vector<int64_t>(s, s + 5);
-    }, "weights_ahead_stats");
     m.attr("GDN_STEP_ROWS") = GDN_STEP_ROWS;
     m.attr("GDN_STEP_KEPT") = GDN_STEP_KEPT;
     m.def("gdn_prefill_supported", &gdn_prefill_supported, "gdn_prefill_supported");
@@ -448,7 +438,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("qsa_attend", &qsa_attend, "qsa_attend",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("lists"), py::arg("counts"), py::arg("pos0"), py::arg("scale"),
           py::arg("gate"), py::arg("out"));
-    m.def("qsa_rows_enable", &qsa_rows_enable, "qsa_rows_enable");
     m.def("qsa_attend_rows", &qsa_attend_rows, "qsa_attend_rows",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("chosen"), py::arg("table"), py::arg("pos0"), py::arg("scale"),
           py::arg("gate"), py::arg("out"));

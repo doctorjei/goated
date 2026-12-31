@@ -60,11 +60,10 @@ struct Attention
     const uint32_t* lists;          // (groups, LIST)
     const int* counts;              // (groups)
     // Of a decode step
-    const int* chosen;              // (tokens, per): complete blocks in ascending order, then negative numbers
+    const int* chosen;              // (tokens, TOP): complete blocks in ascending order, then negative numbers
     const int* table;               // cache pages of the sequence
     float* partials;                // (tokens, KV_HEADS, SPLITS, PART) float4: scratch
     unsigned* arrivals;             // (tokens, KV_HEADS): zeros between launches
-    int per;
     const half* gate;               // (tokens, heads, DIM) or null: before the sigmoid
     half* out;                      // (tokens, heads, DIM)
     int pos0;
@@ -96,14 +95,13 @@ __device__ __forceinline__ bool last_block(unsigned* counter, int expected, int*
 }
 
 // ALONE: a decode step, with a token to a block and its tiles dealt out
-template <int QUERIES, int GQA, bool ALONE>
+template <int QUERIES, bool ALONE>
 __global__ __launch_bounds__(THREADS) void attend_kernel(const Attention a)
 {
-    constexpr int HEADS = KV_HEADS * GQA;
     constexpr int LIVE = QUERIES * GQA;         // a row is a head of a token
     constexpr int ROW_BLOCKS = (LIVE + 15) / 16;    // rows of a fragment. Nobody reads what those without a head hold
     constexpr int ROWS = 16 * ROW_BLOCKS;
-    static_assert(2 * ROW_BLOCKS <= WARPS && 4 * LIVE <= THREADS && (!ALONE || (QUERIES == 1 && GQA == 8)));
+    static_assert(2 * ROW_BLOCKS <= WARPS && 4 * LIVE <= THREADS && (!ALONE || QUERIES == 1));
     __shared__ __attribute__((aligned(16))) half k_lds[KEYS * K_STRIDE];
     __shared__ __attribute__((aligned(16))) half v_lds[v_row(DIM)];
     __shared__ __attribute__((aligned(16))) float s_lds[2][ROW_BLOCKS][16][KEYS + 1];
@@ -130,7 +128,7 @@ __global__ __launch_bounds__(THREADS) void attend_kernel(const Attention a)
         {
             return 1u << 31 | (uint32_t) (a.table[block / PAGE_BLOCKS] * PAGE_BLOCKS + block % PAGE_BLOCKS);
         };
-        const int block = a.chosen[(size_t) group * a.per + (split + lane / TILE_BLOCKS * SPLITS) * TILE_BLOCKS + lane % TILE_BLOCKS];
+        const int block = a.chosen[(size_t) group * TOP + (split + lane / TILE_BLOCKS * SPLITS) * TILE_BLOCKS + lane % TILE_BLOCKS];
         if (own_blocks && split == 0) own = entry(own_block);
         if (block >= 0) held = entry(block);
     }

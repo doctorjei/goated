@@ -10,6 +10,7 @@
 #include "util.cuh"
 #include "hc_lanes.cuh"
 #if defined(USE_ROCM)
+    #include "rocm/rdna3.cuh"
     #include "rocm/weights_ahead.cuh"
 #else
     struct WeightsMark {};
@@ -1011,7 +1012,7 @@ static void check_head(const at::Tensor& w)
 bool head_screen_supported(int device)
 {
 #if defined(USE_ROCM)
-    return !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
+    return rdna3::supported(device);
 #else
     return true;
 #endif

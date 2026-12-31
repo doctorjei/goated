@@ -5,13 +5,12 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
-#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include "../util.h"
 #include "../util.cuh"
 #include "../hc_lanes.cuh"
-#include "rdna_wmma.cuh"
+#include "rdna3.cuh"
 #include "phases_rdna.cuh"
 
 // Mix of GatedResidual (modules/hyperconnections.py) for prompt passes on the matrix cores of RDNA3, from the Q8_0 blocks of
@@ -36,6 +35,8 @@
 namespace
 {
 
+using namespace rdna3;
+
 constexpr int H = 4;                            // streams
 constexpr int RANK = 256;
 constexpr int COLS = 32;                        // columns of a Q8_0 block
@@ -56,7 +57,7 @@ struct Args
     const Q8Block* up;              // (H * D, RANK / 32)
     const float* norm_w;            // (H, D), includes the + 1
     const float* inject;            // (H, D / 4, H, 4) or null: stream, columns / 4, gate, column
-    void* tiles;                    // (blocks, H, D / 32, TOKENS, 32): the streams, float or scaled half
+    half* tiles;                    // (blocks, H, D / 32, TOKENS, 32): the streams, scaled
     float* rmr;                     // (blocks * TOKENS, H): their reciprocal norms
     const half* y_prev;             // (blocks, D / 32, TOKENS, 32) or null: the update that is pending, in tiles too
     const float* post_prev;         // (R, H): its gates
@@ -72,15 +73,6 @@ struct Args
 };
 
 typedef short short2_v __attribute__((ext_vector_type(2)));
-typedef _Float16 half2_v __attribute__((ext_vector_type(2)));
-
-// A barrier for shared memory only. The next step's weights may still be on their way, and __syncthreads waits for them
-__device__ __forceinline__ void lds_barrier()
-{
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    asm volatile("" ::: "memory");
-}
 
 // The same lane of the other half of the wave
 __device__ __forceinline__ uint32_t across(uint32_t v)
@@ -105,23 +97,11 @@ __device__ __forceinline__ float4 widen(uint2 v)
 }
 __device__ __forceinline__ float4 widen(float4 v) { return v; }
 
-// Four values of a stream in memory
-template <typename S> using Four = std::conditional_t<std::is_same_v<S, float>, float4, uint2>;
-
-// Streams in fp16 are stored times this. They start at a hundredth and stay below a hundred in Qwen4, so that all of their
+// Streams in tiles are fp16 times this. They start at a hundredth and stay below a hundred in Qwen4, so that all of their
 // values have the full precision of fp16. The norms and gates take them as they are stored
-template <typename S> constexpr float STREAM_SCALE = std::is_same_v<S, float> ? 1.0f : 32.0f;
-
-__device__ __forceinline__ uint32_t narrow(float x, float y)
-{
-    half2_v v;
-    v.x = (_Float16) x;
-    v.y = (_Float16) y;
-    return __builtin_bit_cast(uint32_t, v);
-}
+constexpr float STREAM_SCALE = 32.0f;
 
 __device__ __forceinline__ float saturate_half(float x) { return __builtin_fminf(__builtin_fmaxf(x, -65504.0f), 65504.0f); }
-__device__ __forceinline__ void store(float4* p, float4 v) { *p = v; }
 __device__ __forceinline__ void store(uint2* p, float4 v)
 {
     *p = make_uint2(narrow(saturate_half(v.x), saturate_half(v.y)), narrow(saturate_half(v.z), saturate_half(v.w)));
@@ -152,16 +132,6 @@ __device__ __forceinline__ half16_t expand(uint4 q, half2_v scale)
     return r;
 }
 
-__device__ __forceinline__ half16_t lds_fragment(const half* p)
-{
-    uint4 v[2];
-    v[0] = ((const uint4*) p)[0];
-    v[1] = ((const uint4*) p)[1];
-    half16_t r;
-    __builtin_memcpy(&r, v, sizeof(r));
-    return r;
-}
-
 __device__ __forceinline__ uint4 load_codes(const int8_t* p)
 {
     uint4 v;
@@ -169,20 +139,16 @@ __device__ __forceinline__ uint4 load_codes(const int8_t* p)
     return v;
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return __builtin_amdgcn_rcpf(1.0f + __expf(-x)); }
-
 // The columns of a stream are tiles in a row
-template <typename S, int D>
-__device__ __forceinline__ S* tile_at(const Args& a, int block, int h, int step)
+template <int D>
+__device__ __forceinline__ half* tile_at(const Args& a, int block, int h, int step)
 {
-    return (S*) a.tiles + (((size_t) block * H + h) * (D / COLS) + step) * TILE;
+    return a.tiles + (((size_t) block * H + h) * (D / COLS) + step) * TILE;
 }
 
-// S: type of the streams
-template <typename S, int D, bool UPDATE, bool GATES>
+template <int D, bool UPDATE, bool GATES>
 __global__ __launch_bounds__(DOWN_THREADS) void gr_down_kernel(Args a)
 {
-    using S4 = Four<S>;
     constexpr int STEPS = D / COLS;
     constexpr int TILES = TOKENS / 16;
     __shared__ __attribute__((aligned(16))) half x_s[2][TOKENS][LDS_COLS];
@@ -197,16 +163,16 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_down_kernel(Args a)
     const int part = lane % 8 * 4;
     int row[2];
     float pending[2], guess[2];
-    S4* s_at[2];
+    uint2* s_at[2];
     const uint2* y_at[2];
     #pragma unroll
     for (int j = 0; j < 2; ++j)
     {
         row[j] = wave * 8 + j * 4 + lane / 8;
         const size_t token = min(block * TOKENS + row[j], a.tokens - 1);
-        pending[j] = UPDATE ? a.post_prev[token * H + h] * STREAM_SCALE<S> : 0.0f;
+        pending[j] = UPDATE ? a.post_prev[token * H + h] * STREAM_SCALE : 0.0f;
         guess[j] = a.rmr[(size_t) (block * TOKENS + row[j]) * H + h];
-        s_at[j] = (S4*) (tile_at<S, D>(a, block, h, 0) + row[j] * COLS + part);
+        s_at[j] = (uint2*) (tile_at<D>(a, block, h, 0) + row[j] * COLS + part);
         y_at[j] = (const uint2*) (a.y_prev + (size_t) block * STEPS * TILE + row[j] * COLS + part);
     }
     const float4* norm_at = (const float4*) (a.norm_w + h * D + part);
@@ -216,7 +182,7 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_down_kernel(Args a)
     const Q8Block* w_at = a.down + ((size_t) (wave * 32 + lane) * H + h) * STEPS;
 
     // All loads run one step ahead
-    S4 s[2];
+    uint2 s[2];
     float4 norm, inject[H];
     uint2 y[2];
     uint4 q[2];
@@ -310,7 +276,7 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_down_kernel(Args a)
     #pragma unroll
     for (int j = 0; j < 2; ++j)
     {
-        const float r = __builtin_amdgcn_rsqf(sum8(total[j]) * (1.0f / D) + a.eps * (STREAM_SCALE<S> * STREAM_SCALE<S>));
+        const float r = __builtin_amdgcn_rsqf(sum8(total[j]) * (1.0f / D) + a.eps * (STREAM_SCALE * STREAM_SCALE));
         const float scale = r * __builtin_amdgcn_rcpf(guess[j]);
         #pragma unroll
         for (int g = 0; g < H; ++g) gate[j][g] = sum8(gate[j][g]) * scale;
@@ -395,29 +361,7 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_down_kernel(Args a)
 }
 
 // 16 consecutive values of a stream
-template <typename S> struct Run;
-template <> struct Run<float>
-{
-    float4 v[4];
-    __device__ __forceinline__ void load(const float* p)
-    {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = ((const float4*) p)[i];
-    }
-    // The values of every other column, 2 * i + upper, of this half of the wave in own and of the other half in other
-    __device__ __forceinline__ void split(bool upper, float (&own)[8], float (&other)[8]) const
-    {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-        {
-            own[2 * i] = upper ? v[i].y : v[i].x;
-            own[2 * i + 1] = upper ? v[i].w : v[i].z;
-            other[2 * i] = across(upper ? v[i].x : v[i].y);
-            other[2 * i + 1] = across(upper ? v[i].z : v[i].w);
-        }
-    }
-};
-template <> struct Run<half>
+struct Run
 {
     uint4 v[2];
     __device__ __forceinline__ void load(const half* p)
@@ -425,6 +369,7 @@ template <> struct Run<half>
         v[0] = ((const uint4*) p)[0];
         v[1] = ((const uint4*) p)[1];
     }
+    // The values of every other column, 2 * i + upper, of this half of the wave in own and of the other half in other
     __device__ __forceinline__ void split(bool upper, float (&own)[8], float (&other)[8]) const
     {
         const uint32_t w[8] = { v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w };
@@ -438,7 +383,7 @@ template <> struct Run<half>
     }
 };
 
-template <typename S, int D>
+template <int D>
 __global__ __launch_bounds__(UP_THREADS) void gr_up_kernel(Args a)
 {
     constexpr int STEPS = D / COLS;
@@ -452,10 +397,10 @@ __global__ __launch_bounds__(UP_THREADS) void gr_up_kernel(Args a)
     const int row = block * UP_TOKENS + wave * 16 + lane % 16, token = min(row, a.tokens - 1);
 
     // The streams load while the gates are computed: each half of the wave 16 columns of its tokens
-    Run<S> s[H];
+    Run s[H];
     #pragma unroll
     for (int h = 0; h < H; ++h)
-        s[h].load(tile_at<S, D>(a, token / TOKENS, h, step) + token % TOKENS * COLS + (upper ? 16 : 0));
+        s[h].load(tile_at<D>(a, token / TOKENS, h, step) + token % TOKENS * COLS + (upper ? 16 : 0));
     const float4 rmr = *(const float4*) (a.rmr + (size_t) token * H);
 
     // The weights of a column of a stream to two threads, half a window each
@@ -559,7 +504,7 @@ constexpr int PIECE = 512;
 struct RowArgs
 {
     void* rows;                     // (R, HS, D)
-    void* tiles;                    // (blocks, HS, D / 32, TOKENS, 32)
+    half* tiles;                    // (blocks, HS, D / 32, TOKENS, 32)
     float* rmr;
     const void* y_prev;
     const float* post_prev;
@@ -567,28 +512,28 @@ struct RowArgs
     float eps;
 };
 
-// HS: H, the streams, with their norms, or 1, a sublayer output
-template <typename T, typename S, int HS, int D>
+// T: four values of a row. HS: H, the streams, with their norms, or 1, a sublayer output
+template <typename T, int HS, int D>
 __global__ __launch_bounds__(DOWN_THREADS) void gr_tile_kernel(RowArgs a)
 {
-    constexpr float SCALE = HS == H ? STREAM_SCALE<S> : 1.0f;
+    constexpr float SCALE = HS == H ? STREAM_SCALE : 1.0f;
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32, h = blockIdx.x, block = blockIdx.y;
-    S* tiles = (S*) a.tiles + ((size_t) block * HS + h) * TOKENS * D;
+    half* tiles = a.tiles + ((size_t) block * HS + h) * TOKENS * D;
     #pragma nounroll
     for (int r = wave * 2; r < TOKENS; r += 16)
     {
         const T* src[2];
         float sum[2] = {};
         #pragma unroll
-        for (int j = 0; j < 2; ++j) src[j] = (const T*) a.rows + ((size_t) min(block * TOKENS + r + j, a.tokens - 1) * HS + h) * D + lane * 4;
+        for (int j = 0; j < 2; ++j) src[j] = (const T*) a.rows + (((size_t) min(block * TOKENS + r + j, a.tokens - 1) * HS + h) * D) / 4 + lane;
         #pragma nounroll
         for (int c = 0; c < D; c += PIECE)
         {
-            Four<T> v[2][PIECE / 128];
+            T v[2][PIECE / 128];
             #pragma unroll
             for (int j = 0; j < 2; ++j)
                 #pragma unroll
-                for (int i = 0; i < PIECE / 128; ++i) v[j][i] = *(const Four<T>*) (src[j] + c + i * 128);
+                for (int i = 0; i < PIECE / 128; ++i) v[j][i] = src[j][(c + i * 128) / 4];
             #pragma unroll
             for (int j = 0; j < 2; ++j)
                 #pragma unroll
@@ -601,7 +546,7 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_tile_kernel(RowArgs a)
                     x.w *= SCALE;
                     if constexpr (HS == H)
                         sum[j] = __fmaf_rn(x.w, x.w, __fmaf_rn(x.z, x.z, __fmaf_rn(x.y, x.y, __fmaf_rn(x.x, x.x, sum[j]))));
-                    store((Four<S>*) (tiles + (c / COLS + i * 4 + lane / 8) * TILE + (r + j) * COLS + lane % 8 * 4), x);
+                    store((uint2*) (tiles + (c / COLS + i * 4 + lane / 8) * TILE + (r + j) * COLS + lane % 8 * 4), x);
                 }
         }
         if constexpr (HS == H)
@@ -616,13 +561,13 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_tile_kernel(RowArgs a)
     }
 }
 
-template <typename S, typename Y, int D>
+template <typename Y, int D>
 __global__ __launch_bounds__(DOWN_THREADS) void gr_untile_kernel(RowArgs a)
 {
     constexpr bool UPDATE = !std::is_void_v<Y>;
     using Y4 = std::conditional_t<UPDATE, Y, uint2>;
     const int lane = threadIdx.x % 32, wave = threadIdx.x / 32, h = blockIdx.x, block = blockIdx.y;
-    const S* tiles = (const S*) a.tiles + ((size_t) block * H + h) * TOKENS * D;
+    const half* tiles = a.tiles + ((size_t) block * H + h) * TOKENS * D;
     #pragma nounroll
     for (int r = wave * 2; r < TOKENS; r += 16)
     {
@@ -637,14 +582,14 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_untile_kernel(RowArgs a)
         #pragma nounroll
         for (int c = 0; c < D; c += PIECE)
         {
-            Four<S> v[2][PIECE / 128];
+            uint2 v[2][PIECE / 128];
             Y4 y[2][PIECE / 128];
             #pragma unroll
             for (int j = 0; j < 2; ++j)
                 #pragma unroll
                 for (int i = 0; i < PIECE / 128; ++i)
                 {
-                    v[j][i] = *(const Four<S>*) (tiles + (c / COLS + i * 4 + lane / 8) * TILE + (r + j) * COLS + lane % 8 * 4);
+                    v[j][i] = *(const uint2*) (tiles + (c / COLS + i * 4 + lane / 8) * TILE + (r + j) * COLS + lane % 8 * 4);
                     if constexpr (UPDATE) y[j][i] = ((const Y4*) a.y_prev)[(token[j] * D + c + i * 128) / 4 + lane];
                 }
             #pragma unroll
@@ -653,10 +598,10 @@ __global__ __launch_bounds__(DOWN_THREADS) void gr_untile_kernel(RowArgs a)
                 for (int i = 0; i < PIECE / 128; ++i)
                 {
                     float4 x = widen(v[j][i]);
-                    x.x *= 1.0f / STREAM_SCALE<S>;
-                    x.y *= 1.0f / STREAM_SCALE<S>;
-                    x.z *= 1.0f / STREAM_SCALE<S>;
-                    x.w *= 1.0f / STREAM_SCALE<S>;
+                    x.x *= 1.0f / STREAM_SCALE;
+                    x.y *= 1.0f / STREAM_SCALE;
+                    x.z *= 1.0f / STREAM_SCALE;
+                    x.w *= 1.0f / STREAM_SCALE;
                     if constexpr (UPDATE)
                     {
                         const float4 u = widen(y[j][i]);
@@ -690,46 +635,44 @@ unsigned* counters(int device)
     return c[device];
 }
 
-template <typename S, int D, bool GATES>
+template <int D, bool GATES>
 void launch(const Args& a, cudaStream_t stream)
 {
     const dim3 grid(H, (a.tokens + TOKENS - 1) / TOKENS);
     if (a.y_prev)
     {
-        gr_down_kernel<S, D, true, GATES><<<grid, DOWN_THREADS, 0, stream>>>(a);
+        gr_down_kernel<D, true, GATES><<<grid, DOWN_THREADS, 0, stream>>>(a);
     }
     else
     {
-        gr_down_kernel<S, D, false, GATES><<<grid, DOWN_THREADS, 0, stream>>>(a);
+        gr_down_kernel<D, false, GATES><<<grid, DOWN_THREADS, 0, stream>>>(a);
     }
-    gr_up_kernel<S, D><<<dim3(D / COLS, (a.tokens + UP_TOKENS - 1) / UP_TOKENS), UP_THREADS, 0, stream>>>(a);
+    gr_up_kernel<D><<<dim3(D / COLS, (a.tokens + UP_TOKENS - 1) / UP_TOKENS), UP_THREADS, 0, stream>>>(a);
 }
 
-template <typename S, int D>
+template <int D>
 void untile(const RowArgs& a, bool y_half, cudaStream_t stream)
 {
     const int blocks = (a.tokens + TOKENS - 1) / TOKENS;
     if (!a.y_prev)
     {
-        gr_untile_kernel<S, void, D><<<dim3(H, blocks), DOWN_THREADS, 0, stream>>>(a);
+        gr_untile_kernel<void, D><<<dim3(H, blocks), DOWN_THREADS, 0, stream>>>(a);
     }
     else if (y_half)
     {
-        gr_untile_kernel<S, uint2, D><<<dim3(H, blocks), DOWN_THREADS, 0, stream>>>(a);
+        gr_untile_kernel<uint2, D><<<dim3(H, blocks), DOWN_THREADS, 0, stream>>>(a);
     }
     else
     {
-        gr_untile_kernel<S, float4, D><<<dim3(H, blocks), DOWN_THREADS, 0, stream>>>(a);
+        gr_untile_kernel<float4, D><<<dim3(H, blocks), DOWN_THREADS, 0, stream>>>(a);
     }
 }
-
-bool dense(const at::Tensor& t, int64_t numel) { return t.is_cuda() && t.is_contiguous() && t.numel() == numel; }
 
 int64_t padded(int64_t tokens) { return (tokens + TOKENS - 1) / TOKENS * TOKENS; }
 
 void check_tiles(const at::Tensor& tiles, const at::Tensor& rmr, int64_t tokens, int64_t D)
 {
-    TORCH_CHECK_FLOAT_HALF(tiles);
+    TORCH_CHECK_DTYPE(tiles, kHalf);
     TORCH_CHECK_DTYPE(rmr, kFloat);
     TORCH_CHECK(gr_prefill_supported(tiles.device().index(), D, RANK), "gr_prefill: unsupported shape or device");
     TORCH_CHECK(tokens > 0 && dense(tiles, padded(tokens) * H * D) && dense(rmr, padded(tokens) * H), "gr_prefill: bad tiles");
@@ -750,14 +693,14 @@ bool check_pending(const c10::optional<at::Tensor>& y_prev, const c10::optional<
 
 bool gr_prefill_supported(int device, int64_t hidden, int64_t rank)
 {
-    return hidden == 2048 && rank == RANK && !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
+    return hidden == 2048 && rank == RANK && supported(device);
 }
 
 // Streams to tiles for gr_prefill, padded to a multiple of 64 tokens
 void gr_tile
 (
     const at::Tensor& streams,                  // (R, H, D) float
-    at::Tensor tiles,                           // (padded R * H * D) float or half
+    at::Tensor tiles,                           // (padded R * H * D) half
     at::Tensor rmr,                             // (padded R * H) float: reciprocal norms, for gr_prefill
     double rms_eps
 )
@@ -768,15 +711,8 @@ void gr_tile
     check_tiles(tiles, rmr, R, D);
     const at::cuda::OptionalCUDAGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const RowArgs a = { streams.data_ptr(), tiles.data_ptr(), (float*) rmr.data_ptr(), nullptr, nullptr, (int) R, (float) rms_eps };
-    if (tiles.dtype() == at::kHalf)
-    {
-        gr_tile_kernel<float, half, H, 2048><<<dim3(H, padded(R) / TOKENS), DOWN_THREADS, 0, stream>>>(a);
-    }
-    else
-    {
-        gr_tile_kernel<float, float, H, 2048><<<dim3(H, padded(R) / TOKENS), DOWN_THREADS, 0, stream>>>(a);
-    }
+    const RowArgs a = { streams.data_ptr(), (half*) tiles.data_ptr(), (float*) rmr.data_ptr(), nullptr, nullptr, (int) R, (float) rms_eps };
+    gr_tile_kernel<float4, H, 2048><<<dim3(H, padded(R) / TOKENS), DOWN_THREADS, 0, stream>>>(a);
     cuda_check(cudaPeekAtLastError());
 }
 
@@ -790,23 +726,22 @@ void gr_untile
 )
 {
     TORCH_CHECK_DTYPE(streams, kFloat);
-    TORCH_CHECK_FLOAT_HALF(tiles);
+    TORCH_CHECK_DTYPE(tiles, kHalf);
     TORCH_CHECK(streams.dim() == 3 && streams.size(1) == H && streams.is_contiguous() && streams.is_cuda(), "gr_untile: streams shape");
     const int64_t R = streams.size(0), D = streams.size(2);
     TORCH_CHECK(D == 2048 && R > 0 && dense(tiles, padded(R) * H * D), "gr_untile: bad tiles");
     const bool y_half = check_pending(y_prev, post_prev, R, D);
     const at::cuda::OptionalCUDAGuard device_guard(streams.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const RowArgs a = { streams.data_ptr(), tiles.data_ptr(), nullptr, y_prev ? y_prev->data_ptr() : nullptr,
+    const RowArgs a = { streams.data_ptr(), (half*) tiles.data_ptr(), nullptr, y_prev ? y_prev->data_ptr() : nullptr,
                         post_prev ? (const float*) post_prev->data_ptr() : nullptr, (int) R, 0.0f };
-    if (tiles.dtype() == at::kHalf) untile<half, 2048>(a, y_half, stream);
-    else                            untile<float, 2048>(a, y_half, stream);
+    untile<2048>(a, y_half, stream);
     cuda_check(cudaPeekAtLastError());
 }
 
 void gr_prefill
 (
-    at::Tensor tiles,                           // (padded R * H * D) float or half: from gr_tile, updated in place if y_prev is given
+    at::Tensor tiles,                           // (padded R * H * D) half: from gr_tile, updated in place if y_prev is given
     at::Tensor rmr,                             // (padded R * H) float: goes with the tiles
     const at::Tensor& down,                     // (RANK, H * D / 32 * 34) uint8: Q8_0 blocks
     const at::Tensor& up,                       // (H * D, RANK / 32 * 34) uint8
@@ -865,7 +800,7 @@ void gr_prefill
     for (int64_t r0 = 0; r0 < R; r0 += slab)
     {
         a.tokens = (int) std::min(slab, R - r0);
-        a.tiles = (char*) tiles.data_ptr() + r0 * H * D * tiles.element_size();
+        a.tiles = (half*) tiles.data_ptr() + r0 * H * D;
         a.rmr = (float*) rmr.data_ptr() + r0 * H;
         a.mixed = (half*) mixed.data_ptr() + r0 * D;
         if (post) a.post = (float*) post->data_ptr() + r0 * H;
@@ -873,24 +808,19 @@ void gr_prefill
         {
             a.y_prev = (const half*) y.data_ptr();
             a.post_prev = (const float*) post_prev->data_ptr() + r0 * H;
-            const RowArgs u = { (char*) y_prev->data_ptr() + r0 * D * y_prev->element_size(), y.data_ptr(), nullptr, nullptr, nullptr, a.tokens, 0.0f };
+            const RowArgs u = { (char*) y_prev->data_ptr() + r0 * D * y_prev->element_size(), (half*) y.data_ptr(), nullptr, nullptr, nullptr, a.tokens, 0.0f };
             const dim3 grid(1, padded(a.tokens) / TOKENS);
             if (y_half)
             {
-                gr_tile_kernel<half, half, 1, 2048><<<grid, DOWN_THREADS, 0, stream>>>(u);
+                gr_tile_kernel<uint2, 1, 2048><<<grid, DOWN_THREADS, 0, stream>>>(u);
             }
             else
             {
-                gr_tile_kernel<float, half, 1, 2048><<<grid, DOWN_THREADS, 0, stream>>>(u);
+                gr_tile_kernel<float4, 1, 2048><<<grid, DOWN_THREADS, 0, stream>>>(u);
             }
         }
-        const auto go = [&] (auto s)
-        {
-            if (inject) launch<decltype(s), 2048, true>(a, stream);
-            else        launch<decltype(s), 2048, false>(a, stream);
-        };
-        if (tiles.dtype() == at::kHalf) go(half());
-        else                            go(float());
+        if (inject) launch<2048, true>(a, stream);
+        else        launch<2048, false>(a, stream);
     }
     cuda_check(cudaPeekAtLastError());
 }

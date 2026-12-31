@@ -17,6 +17,5 @@ void gr_mix_q8
     c10::optional<at::Tensor> post,
     at::Tensor mixed,
     const c10::optional<at::Tensor>& y_prev,
-    const c10::optional<at::Tensor>& post_prev,
-    const c10::optional<at::Tensor>& next
+    const c10::optional<at::Tensor>& post_prev
 );

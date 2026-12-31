@@ -124,15 +124,7 @@ void ple_decode_step_kernel
             for (int off = 16; off > 0; off >>= 1)
                 a[i] += __shfl_xor_sync(0xffffffff, a[i], off);
         }
-        if (lane == 0)
-        {
-            const float g = a[2] * (rsqrtf(a[0] / (float) D + rms_eps) * rsqrtf(a[1] / (float) D + rms_eps)) * gate_scale;
-            const float r = sqrtf(fmaxf(fabsf(g), 1e-6f));
-            const float ss = g > 0.0f ? r : (g < 0.0f ? -r : 0.0f);
-            const float gate = __fdividef(1.0f, 1.0f + __expf(-ss));
-            s_token[warp][0] = gate;
-            s_token[warp][1] = rsqrtf((gate * gate * a[3]) / (float) D + rms_eps);
-        }
+        if (lane == 0) ple_gate(a, D, rms_eps, gate_scale, s_token[warp]);
     }
     __syncthreads();
 
@@ -172,6 +164,16 @@ void ple_decode_step_kernel
         for (int i = 0; i < PLE_WINDOW + S; ++i)
             if (i >= first) row[i + shift] = __float2half_rn(x[j][i]);
     }
+}
+
+template <typename weight_t, int S, typename... Args>
+void ple_decode_step_launch(const int s, cudaStream_t stream, float* streams, const half* key, const half* value, const weight_t* norm_key_w,
+                            const weight_t* norm_query_w, const weight_t* norm_conv_w, const half* conv_w, half* conv_state, const int H, const int D, Args... args)
+{
+    if constexpr (S > 1)
+        if (s < S) return ple_decode_step_launch<weight_t, S - 1>(s, stream, streams, key, value, norm_key_w, norm_query_w, norm_conv_w, conv_w, conv_state, H, D, args...);
+    ple_decode_step_kernel<weight_t, S><<<(unsigned int) H, (unsigned int) (D / 4), 0, stream>>>
+        (streams, key, value, norm_key_w, norm_query_w, norm_conv_w, conv_w, conv_state, H, D, args...);
 }
 
 bool ple_decode_step_ok(int64_t D, int64_t taps, int64_t dilation)

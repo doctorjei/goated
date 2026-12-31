@@ -46,7 +46,6 @@ BC_DFlash2Round::BC_DFlash2Round
     c10::optional<at::Tensor> _head_sketch,
     c10::optional<at::Tensor> _head_scratch,
     double _scale,
-    double _softcap,
     at::Tensor _gate_proj,
     at::Tensor _pred_codebook,
     at::Tensor _succ_codebook,
@@ -67,7 +66,7 @@ BC_DFlash2Round::BC_DFlash2Round
     attns(std::move(_attns)), mlps(std::move(_mlps)), norm_eps(_norm_eps), regime(_regime),
     table(std::move(_table)), final_norm(std::move(_final_norm)), head(std::move(_head)), vocab(_vocab),
     head_prefix(_head_prefix), head_tail(_head_tail), head_sketch(std::move(_head_sketch)), head_scratch(std::move(_head_scratch)),
-    scale(_scale), softcap(_softcap),
+    scale(_scale),
     gate_proj(std::move(_gate_proj)), pred_codebook(std::move(_pred_codebook)), succ_codebook(std::move(_succ_codebook)),
     fc(std::move(_fc)), fc_norm(std::move(_fc_norm)),
     kv_ptrs_trellis(std::move(_kv_ptrs_trellis)), kv_ptrs_suh(std::move(_kv_ptrs_suh)), kv_ptrs_svh(std::move(_kv_ptrs_svh)),
@@ -90,15 +89,6 @@ BC_DFlash2Round::BC_DFlash2Round
                 (head_prefix == 0 || (head_prefix % 8 == 0 && head_prefix < head_tail && head_tail < vocab)), "BC_DFlash2Round: bad head");
     TORCH_CHECK(gate_proj.dtype() == at::kHalf, "BC_DFlash2Round: the selector's projection must be fp16");
     TORCH_CHECK(kv_ptrs_trellis.numel() == 2 * layers, "BC_DFlash2Round: a key and a value projection per layer");
-#if defined(USE_ROCM)
-    if (kv_mul1)
-    {
-        const at::Tensor t = kv_ptrs_trellis.cpu(), u = kv_ptrs_suh.cpu(), v = kv_ptrs_svh.cpu();
-        const auto at = [](const at::Tensor& p, int i) { return (void*) ((const int64_t*) p.data_ptr())[i]; };
-        const int width = attns[0]->num_kv_heads * attns[0]->head_dim;
-        for (int i = 0; i < 2 * layers; ++i) kv_group.push_back({at(t, i), (const half*) at(u, i), (const half*) at(v, i), nullptr, width, width, false});
-    }
-#endif
 
     const BC_Attention& a = *attns[0];
     TORCH_CHECK(a.inv_freq && !a.quant_cache, "BC_DFlash2Round: rings must be fp16, keys rotary");
@@ -181,10 +171,10 @@ void BC_DFlash2Round::take_rows(const std::vector<at::Tensor>& states, int n, in
     at::Tensor out = kv.narrow(0, 0, 2 * layers * n * width).view({2 * layers, n, width});
     bool grouped = false;
 #if defined(USE_ROCM)
-    for (size_t i = 0; i < kv_group.size(); ++i) kv_group[i].out = (half*) out.data_ptr() + i * n * width;
-    grouped = kv_group.size() && kv_K == (int) kv_K && kv_group.size() <= EXL3_GROUP_MAX_MATRICES &&
-              exl3_group_launch(cn.data_ptr(), nullptr, n, hidden, kv_group.data(), (int) kv_group.size(), (int) kv_K, 2, nullptr,
-                                cn.device().index(), at::cuda::getCurrentCUDAStream().stream());
+    Exl3Group group;
+    for (int i = 0; i < layers; ++i) group.add(*attns[i]->k_proj, out.select(0, i));
+    for (int i = 0; i < layers; ++i) group.add(*attns[i]->v_proj, out.select(0, layers + i));
+    grouped = group.launch(cn);
 #endif
     if (!grouped)
         exl3_mgemm_gr(cn.view({1, n, hidden}), kv_ptrs_trellis, out, kv_ptrs_suh, xh.narrow(0, 0, (int64_t) 2 * layers * n * hidden).view({2 * layers, n, hidden}),
@@ -232,8 +222,8 @@ int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position,
         at::matmul_out(dyn, y2, conv_projs[i]);
         dflash2_dynconv(y, prepare, conv_bases[i].select(0, 0), z, hidden / groups, false);
         if (i % 2 == 0)
-            attns[i / 2]->run_nogil(1, rows, z, o, seqlen, block_table, position, c10::nullopt, c10::nullopt, c10::nullopt, regime, 0,
-                                    c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, false);
+            attns[i / 2]->run(1, rows, z, o, seqlen, block_table, position, c10::nullopt, c10::nullopt, c10::nullopt, regime, 0,
+                              c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, false);
         else
             mlps[i / 2]->run_bszN(z, o, false);
         dflash2_dynconv(o, finish, conv_bases[i].select(0, 1), x, hidden / groups, true);
@@ -244,7 +234,7 @@ int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position,
     at::Tensor drafts = h.narrow(0, 1, D);
     small_head = small_head && head_prefix;
     at::matmul_out(gate, drafts, gate_proj);
-    if (sigmas > 0.0 && head_sketch && softcap == 0.0)
+    if (sigmas > 0.0 && head_sketch)
         head_screen(head, *head_sketch, *head_scratch, drafts, small_head ? head_prefix : vocab, small_head ? head_tail : 0, small_head ? vocab : 0,
                     sigmas, scale, unary.select(0, 0), cands.select(0, 0), 0);
     else
@@ -260,7 +250,7 @@ int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position,
         }
         else
             gguf_q6k_gemm(head.narrow(0, 0, vocab), drafts, logits.narrow(1, 0, vocab));
-        dflash2_topk_tail(logits.unsqueeze(0), width, scale, softcap, unary, cands, tail, tail_id, counters);
+        dflash2_topk_tail(logits.unsqueeze(0), width, scale, 0.0f, unary, cands, tail, tail_id, counters);
     }
     dflash2_selector_walk(unary, cands, gate.unsqueeze(0), pred_codebook, succ_codebook, t.anchor_d, t.ids_d, t.conf_d);
     return id;
@@ -270,7 +260,7 @@ void BC_DFlash2Round::wait(Ticket& t)
 {
     const volatile int64_t* ids = (const volatile int64_t*) t.ids.data_ptr();
     const volatile uint32_t* conf = (const volatile uint32_t*) t.conf.data_ptr();
-    slow_waits += host_wait([=, n = rows]
+    host_wait([=, n = rows]
     {
         for (int r = n - 1; r >= 0; --r)
             if (ids[r] == NO_TOKEN || conf[r] == NO_SCORE) return false;

@@ -248,19 +248,18 @@ class GDNState:
             assert num_tokens <= last_history, \
                 f"GDN rewind: {num_tokens} tokens exceeds the recorded history of {last_history}"
             if self.pending is not None:
-                self._drop_deferred(num_tokens)
+                return self._drop_deferred(num_tokens)
+            args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
+                    self.base_row(), self.scratch_row())
+            if not self.cache.model.loaded_tp:
+                _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
             else:
-                args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
-                        self.base_row(), self.scratch_row())
-                if not self.cache.model.loaded_tp:
-                    _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
-                else:
-                    # Queue the rewind to ride along on the next forward_tp/prefill_tp (or flush before
-                    # any other TP recurrent-cache RPC), avoiding a dedicated pipe round-trip every step
-                    self.cache.model.tp_pending_rewinds.append((id(self.cache),) + args)
-                # The scratch row now holds the committed state: the whole pass, or the replayed
-                # accepted prefix. It becomes the base row
-                self.parity = 1 - self.parity
+                # Queue the rewind to ride along on the next forward_tp/prefill_tp (or flush before
+                # any other TP recurrent-cache RPC), avoiding a dedicated pipe round-trip every step
+                self.cache.model.tp_pending_rewinds.append((id(self.cache),) + args)
+            # The scratch row now holds the committed state: the whole pass, or the replayed
+            # accepted prefix. It becomes the base row
+            self.parity = 1 - self.parity
         self.position -= num_tokens
         self.last_history = 0
         self.spec_row = None
@@ -275,13 +274,12 @@ class GDNState:
         last_history = self.last_history
         if last_history > 0:
             num_tokens = last_history + 1
+            if self.pending is not None:
+                return self._drop_deferred(num_tokens)
             args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
                     self.base_row(), self.scratch_row())
             assert not self.cache.model.loaded_tp, "GDN discard: tensor-parallel not supported"
-            if self.pending is not None:
-                self._drop_deferred(num_tokens)
-            else:
-                _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
+            _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
             self.position -= num_tokens
         self.last_history = 0
         self.spec_row = None
@@ -295,6 +293,10 @@ class GDNState:
                 l.rewind(self.slot, self.last_history, num_tokens)
         self.pending -= num_tokens
         self.conv_ahead = num_tokens
+        self.position -= num_tokens
+        self.last_history = 0
+        self.spec_row = None
+        self.spec_shape = None
 
 
     def rollback_capacity(self):
@@ -1731,12 +1733,13 @@ class GatedDeltaNet(Module):
         return to2(x, out_dtype, self.out_dtype)
 
 
-    def _prefill_fused_ok(self) -> bool:
+    def _fused_supported(self, device) -> bool:
+        """Whether ext.gdn_prefill and its kernel for deferred passes take the layer's form on the device"""
+        device = torch.device(device)
         return (
-            _gdn_prefill_enable and hasattr(ext, "gdn_prefill") and
+            hasattr(ext, "gdn_prefill") and device.type == "cuda" and
             self.qkv_proj is not None and self.z_proj is not None and not self.kda and self.num_householder == 1 and
-            not self.norm.gate_first and self.norm.groups == 1 and
-            ext.gdn_prefill_supported(torch.device(self.device).index, self.k_head_dim, self.v_head_dim)
+            ext.gdn_prefill_supported(device.index or 0, self.k_head_dim, self.v_head_dim)
         )
 
 
@@ -1750,12 +1753,8 @@ class GatedDeltaNet(Module):
 
 
     def may_step(self, device) -> bool:
-        """Whether the layer's form and the device allow deferred passes (GDNState.defer)"""
-        return (
-            _gdn_step_enable and hasattr(ext, "GDN_STEP_KEPT") and torch.device(device).type == "cuda" and
-            self.qkv_proj is not None and self.z_proj is not None and not self.kda and self.num_householder == 1 and
-            ext.gdn_prefill_supported(torch.device(device).index or 0, self.k_head_dim, self.v_head_dim)
-        )
+        """Whether the layer may have deferred passes on the device (GDNState.defer)"""
+        return _gdn_step_enable and self._fused_supported(device)
 
 
     def can_step(self) -> bool:
@@ -1822,7 +1821,10 @@ class GatedDeltaNet(Module):
         stage,
     ) -> torch.Tensor:
         bsz, seqlen, _ = x.shape
-        if seqlen > 32 and not save_history and not scan_history and self._prefill_fused_ok():
+        if (
+            _gdn_prefill_enable and seqlen > 32 and not save_history and not scan_history
+            and not self.norm.gate_first and self.norm.groups == 1 and self._fused_supported(self.device)
+        ):
             return self._forward_fused(x, params, conv_state, recurrent_state, recurrent_slots)
         conv_token_major = False
 

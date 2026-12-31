@@ -32,8 +32,8 @@
 
 #if defined(USE_ROCM)
 
-#include <cstring>
 #include <ATen/ops/empty.h>
+#include "rdna3.cuh"
 
 namespace q6k_rdna
 {
@@ -178,11 +178,6 @@ __global__ __launch_bounds__(WAVES * 32) void gemm
         q6k_store(y + r * y_stride + n0 + c16, s);
     }
 #endif
-}
-
-static bool supported(int device)
-{
-    return !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
 }
 
 template <typename TX, typename TY>

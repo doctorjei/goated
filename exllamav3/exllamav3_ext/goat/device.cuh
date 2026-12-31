@@ -49,10 +49,6 @@ __device__ __forceinline__ int Uniform(int v) { return __builtin_amdgcn_readfirs
 /// Lane `lane`'s v, in every lane.
 __device__ __forceinline__ int ReadLane(int v, int lane) { return __builtin_amdgcn_readlane(v, lane); }
 __device__ __forceinline__ std::uint32_t Ballot(bool v) { return __builtin_amdgcn_ballot_w32(v); }
-template<class T>
-__device__ __forceinline__ T ShuffleXor(T v, int offset) { return __shfl_xor(v, offset, 32); }
-/// A partial another workgroup wrote.
-__device__ __forceinline__ float LoadShared(const float* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
 /// A barrier for shared memory alone: __syncthreads would also wait for every global load in flight.
 __device__ __forceinline__ void SyncShared() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -118,9 +114,6 @@ __device__ __forceinline__ std::uint32_t ShiftPair(std::uint32_t high, std::uint
 __device__ __forceinline__ int Uniform(int v) { return v; }
 __device__ __forceinline__ int ReadLane(int v, int lane) { return __shfl_sync(0xffffffffu, v, lane); }
 __device__ __forceinline__ std::uint32_t Ballot(bool v) { return __ballot_sync(0xffffffffu, v); }
-template<class T>
-__device__ __forceinline__ T ShuffleXor(T v, int offset) { return __shfl_xor_sync(0xffffffffu, v, offset); }
-__device__ __forceinline__ float LoadShared(const float* p) { return *const_cast<const volatile float*>(p); }
 __device__ __forceinline__ void SyncShared() { __syncthreads(); }
 
 __device__ __forceinline__ int LowestBit(std::uint64_t s) { return __ffsll((long long) s) - 1; }

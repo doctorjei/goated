@@ -4,10 +4,10 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
-#include <cstring>
 #include "../util.h"
 #include "../util.cuh"
 #include "../hc_lanes.cuh"
+#include "rdna3.cuh"
 
 // Gated DeltaNet (modules/gated_delta_net.py) on RDNA3 in one launch: decays and betas, q and k norms, the recurrence and the
 // gated output norm, one value head to a block. Ported from Gufo (license below),
@@ -54,6 +54,8 @@
 namespace
 {
 
+using namespace rdna3;
+
 constexpr int DIM = 128;                        // keys and values of a head
 constexpr int WAVES = 8;
 constexpr int THREADS = 32 * WAVES;
@@ -92,10 +94,6 @@ struct Args
 
 typedef uint32_t uint2_v __attribute__((ext_vector_type(2)));
 typedef uint32_t uint4_v __attribute__((ext_vector_type(4)));
-typedef _Float16 half2_v __attribute__((ext_vector_type(2)));
-typedef float float4_v __attribute__((ext_vector_type(4)));
-
-__device__ __forceinline__ half2_v as_half2(uint32_t v) { return __builtin_bit_cast(half2_v, v); }
 
 // Neighboring values of a state, which is not needed again before the next step
 template <typename T> using Global = __attribute__((address_space(1))) T;
@@ -120,7 +118,6 @@ __device__ __forceinline__ void store(float* p, float a, float b)
     __builtin_nontemporal_store(uint2_v{__float_as_uint(a), __float_as_uint(b)}, (Global<uint2_v>*) p);
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return __builtin_amdgcn_rcpf(1.0f + __expf(-x)); }
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(__expf(x)); }
 
 // Every lane receives the sum over the wave
@@ -225,22 +222,6 @@ __device__ __forceinline__ void update_state(Keys (&s)[ROWS][2], const Keys& k, 
 #undef GDN_UPDATE
 #undef GDN_REGISTERS
 
-// Sum over the four lanes of a row
-__device__ __forceinline__ float row_sum(float v)
-{
-    v += hc_xor<1>(v);
-    v += hc_xor<2>(v);
-    return v;
-}
-
-// Orders LDS alone: __syncthreads would also drain the loads in flight for later windows
-__device__ __forceinline__ void lds_barrier()
-{
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    asm volatile("" ::: "memory");
-}
-
 // What the step of a token needs besides its q and k
 struct Token
 {
@@ -302,8 +283,8 @@ __device__ __forceinline__ void advance(Keys (&s)[ROWS][2], Keys (&qv)[2], Keys 
     #pragma unroll
     for (int r = 0; r < ROWS; ++r)
     {
-        u[r] = row_sum(u[r]);
-        p[r] = row_sum(p[r]);
+        u[r] = hc_xor_sum<1, 4>(u[r], ~0u);
+        p[r] = hc_xor_sum<1, 4>(p[r], ~0u);
         update[r] = __fmaf_rn(-u[r], token.inv_k, token.v[r]) * token.beta * token.inv_k;
         o[r] = __fmaf_rn(token.kq, update[r], p[r]) * token.q_scale;
     }
@@ -679,7 +660,7 @@ __global__ __launch_bounds__(THREADS) void gdn_step_kernel(GdnStep g)
 
 bool gdn_prefill_supported(int device, int64_t k_head_dim, int64_t v_head_dim)
 {
-    return k_head_dim == DIM && v_head_dim == DIM && !strncmp(at::cuda::getDeviceProperties(device)->gcnArchName, "gfx11", 5);
+    return k_head_dim == DIM && v_head_dim == DIM && rdna3::supported(device);
 }
 
 void gdn_prefill
@@ -699,7 +680,6 @@ void gdn_prefill
 )
 {
     const int64_t T = qkv.size(0), VH = a.size(-1), KH = num_k_heads;
-    const auto dense = [] (const at::Tensor& t, int64_t n) { return t.numel() == n && t.is_contiguous(); };
     TORCH_CHECK_DTYPE(qkv, kBFloat16);
     TORCH_CHECK_DTYPE(a, kFloat);
     TORCH_CHECK_DTYPE(b, kFloat);

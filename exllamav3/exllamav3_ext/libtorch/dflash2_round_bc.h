@@ -21,7 +21,6 @@ py::class_<BC_DFlash2Round, std::shared_ptr<BC_DFlash2Round>>(m, "BC_DFlash2Roun
         c10::optional<at::Tensor>,
         c10::optional<at::Tensor>,
         double,
-        double,
         at::Tensor,
         at::Tensor,
         at::Tensor,
@@ -56,7 +55,6 @@ py::class_<BC_DFlash2Round, std::shared_ptr<BC_DFlash2Round>>(m, "BC_DFlash2Roun
     py::arg("head_sketch"),
     py::arg("head_scratch"),
     py::arg("scale"),
-    py::arg("softcap"),
     py::arg("gate_proj"),
     py::arg("pred_codebook"),
     py::arg("succ_codebook"),
@@ -76,5 +74,4 @@ py::class_<BC_DFlash2Round, std::shared_ptr<BC_DFlash2Round>>(m, "BC_DFlash2Roun
 .def("take_rows", &BC_DFlash2Round::take_rows, py::arg("states"), py::arg("n"), py::arg("ring_row"), py::arg("position"))
 .def("launch", &BC_DFlash2Round::launch, py::arg("anchor"), py::arg("cache_pos"), py::arg("position"), py::arg("block_table"), py::arg("small_head"),
      py::arg("sigmas"))
-.def("collect", &BC_DFlash2Round::collect, py::arg("ticket"))
-.def_readonly("slow_waits", &BC_DFlash2Round::slow_waits);
+.def("collect", &BC_DFlash2Round::collect, py::arg("ticket"));

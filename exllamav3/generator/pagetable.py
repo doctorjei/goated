@@ -679,11 +679,10 @@ class PageTable:
         return start + shared[-2] if len(shared) > 1 else 0
 
 
-    def copy_start(self, source: CachePage, page: CachePage):
+    def copy_start(self, source: CachePage, page: CachePage, n: int):
         """
-        Begin a page with the contents of an unfinished one.
+        Begin a page with the first n tokens of another.
         """
-        n = source.kv_position
         for c in (self.generator.cache, self.generator.draft_cache):
             if c is not None:
                 c.copy_page(c, source.page_index, page.page_index, n)
@@ -705,7 +704,7 @@ class PageTable:
         self.evict(page)
         page.clear()
         page.access_serial = self.access_serial
-        self.copy_start(source, page)
+        self.copy_start(source, page, source.kv_position)
         return page
 
 

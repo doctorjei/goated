@@ -34,7 +34,6 @@ _gr_mix_q8_enable = os.environ.get("EXL3_GR_MIX_Q8", "1") != "0"
 _gr_prefill_enable = os.environ.get("EXL3_GR_PREFILL", "1") != "0"
 _GR_TILE_TOKENS = 64            # the tiles hold a multiple of this many tokens
 _GR_TILE_SLAB = 768             # tokens at a time: their streams stay in the last-level cache in between the two launches
-_gr_tile_dtype = torch.half     # or fp32
 
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
@@ -980,7 +979,7 @@ class GatedResidual(Module):
             n = -(-R // _GR_TILE_TOKENS) * _GR_TILE_TOKENS * H
             tiles = (
                 streams,
-                torch.empty(n * D, dtype = _gr_tile_dtype, device = dev),
+                torch.empty(n * D, dtype = torch.half, device = dev),
                 torch.empty(n, dtype = torch.float, device = dev),
             )
             ext.gr_tile(streams.view(R, H, D), *tiles[1:], self.rms_eps)
@@ -1049,16 +1048,11 @@ class GatedResidual(Module):
             and nxt.rank > 0 and nxt.rank % 2 == 0
             and "backend" not in params
         )
-        if (
-            (can_defer_prefill or can_defer_decode)
-            and x.is_contiguous() and x.dtype == torch.float
-        ):
+        defer = (can_defer_prefill or can_defer_decode) and x.is_contiguous() and x.dtype == torch.float
+        if defer or "hc_tiles" in params:
             params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)
-            return x
-        if "hc_tiles" in params:
-            # The next site does not take the update: the streams leave their tiles with it
-            params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)
-            hc_flush(params)
+            if not defer:
+                hc_flush(params)        # the streams leave their tiles with the update
             return x
         # Decode-class rows: also emit the successor's weighted stream copy for its fused mix
         # (the prefill path applies the weight itself). Same static bucket for every site on

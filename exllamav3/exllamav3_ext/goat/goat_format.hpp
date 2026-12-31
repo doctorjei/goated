@@ -27,8 +27,9 @@ namespace goat::quant {
 //                     128 of a row that is no multiple of 256 have their own
 //
 // A code c stands for m = master_gain * gain * c - master_offset * offset, an
-// entry of the matrix M rotated as rotation_metadata.hpp describes, both
-// sides in blocks of 128.
+// entry of the matrix M. The weights are W = diag(sv) * Hn * M * Hn * diag(su),
+// Hn the orthonormal 128-point Sylvester-Hadamard matrix applied blockwise,
+// su and sv sign vectors.
 //
 // Goat<bits>s<n> is any of these; the decoder and the kernels take the bits
 // and the group from its id.
@@ -91,9 +92,6 @@ struct GoatLayout {
   [[nodiscard]] static constexpr int Pair(int g) { return g / 2 * 3; }
   [[nodiscard]] static constexpr int Master(int b) { return b / 2 * 4; }
 };
-
-/// Registers these formats (tensor_format.hpp). Repeating it is harmless.
-void RegisterGoatFormats();
 
 }  // namespace goat::quant
 
