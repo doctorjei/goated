@@ -7,6 +7,7 @@
 #include "util.cuh"
 #include "reduction.cuh"
 #include "hgemm.cuh"
+#include "hc_lanes.cuh"
 #if defined(USE_ROCM)
     #include "rocm/routing_gemv_rdna.cuh"
 #endif
@@ -1187,6 +1188,7 @@ static void routing_proj_f32
 #endif
 }
 
+#include "routing_few_rows.cuh"
 
 /*
 Group-limited DS3 routing (n_group > 1) on fp32 logits
