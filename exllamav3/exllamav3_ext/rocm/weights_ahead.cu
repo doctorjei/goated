@@ -154,11 +154,12 @@ struct Device
     std::pair<int64_t, unsigned> covered = {0, 0};      // the pass whose start the last launch has read, too
     int covered_chunks = 0;
     int64_t launches = 0, tables = 0;
+    int suits = -1;                                     // whether the reads are on by default, -1: not known yet
 };
 
 std::mutex mu;
 Device devices[32];
-bool enabled = [] { const char* e = std::getenv("EXL3_WEIGHTS_AHEAD"); return e && std::strcmp(e, "0"); }();
+int setting = [] { const char* e = std::getenv("EXL3_WEIGHTS_AHEAD"); return e && *e ? (int) (std::strcmp(e, "0") != 0) : -1; }();
 int window_chunks = (12 << 20) / CHUNK, warps = 16;
 
 void set_ranges(Pass& p)
@@ -227,6 +228,19 @@ void launch(Device& d, int64_t id, Pass& p)
     ++d.launches;
 }
 
+// By default for Strix Halo, whose last-level cache of 32 MB holds the window: where they were measured to help
+bool enabled(int device)
+{
+    if (setting >= 0) return setting;
+    int& suits = devices[device].suits;
+    if (suits < 0)
+    {
+        const char* arch = at::cuda::getDeviceProperties(device)->gcnArchName;
+        suits = !std::strncmp(arch, "gfx1151", 7) && (arch[7] == 0 || arch[7] == ':');
+    }
+    return suits;
+}
+
 bool same(const std::vector<WeightsRange>& a, const std::vector<WeightsRange>& b)
 {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const WeightsRange& x, const WeightsRange& y) { return x.data == y.data && x.bytes == y.bytes; });
@@ -234,10 +248,10 @@ bool same(const std::vector<WeightsRange>& a, const std::vector<WeightsRange>& b
 
 }  // namespace
 
-bool weights_ahead_enable(bool on)
+int weights_ahead_enable(int on)
 {
     std::lock_guard<std::mutex> lock(mu);
-    return std::exchange(enabled, on);
+    return std::exchange(setting, on < 0 ? -1 : on != 0);
 }
 
 void weights_ahead_begin(int device, int64_t pass)
@@ -245,16 +259,23 @@ void weights_ahead_begin(int device, int64_t pass)
     if (device < 0 || device >= 32) return;
     std::lock_guard<std::mutex> lock(mu);
     Device& d = devices[device];
+    const bool on = enabled(device);
     if (d.current)
     {
         Pass& last = d.passes[d.current];
-        if (enabled && !last.seen.empty() && !same(last.seen, last.ranges)) set_ranges(last);
+        if (on && !last.seen.empty() && !same(last.seen, last.ranges)) set_ranges(last);
         last.seen.clear();
         if (pass) last.next = pass;
     }
-    d.current = enabled ? pass : 0;
+    d.current = on ? pass : 0;
     d.reads = 0;
     d.base += STRIDE;
+}
+
+bool weights_ahead_active(int device)
+{
+    std::lock_guard<std::mutex> lock(mu);
+    return device >= 0 && device < 32 && devices[device].current;
 }
 
 WeightsMark weights_ahead_read(int device, const WeightsRange* r, int count)

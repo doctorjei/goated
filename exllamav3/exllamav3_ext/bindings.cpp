@@ -411,6 +411,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_group_gemm", &exl3_group_gemm, "exl3_group_gemm");
     m.def("weights_ahead_enable", &weights_ahead_enable, "weights_ahead_enable");
     m.def("weights_ahead_begin", &weights_ahead_begin, "weights_ahead_begin");
+    m.def("weights_ahead_active", &weights_ahead_active, "weights_ahead_active");
     m.def("weights_ahead_drop", &weights_ahead_drop, "weights_ahead_drop");
     m.def("weights_ahead_config", &weights_ahead_config, "weights_ahead_config",
           py::arg("megabytes") = 12, py::arg("warps") = 16);
