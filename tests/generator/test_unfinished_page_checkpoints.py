@@ -129,6 +129,24 @@ def test_no_pass_for_a_checkpoint_a_few_tokens_on():
     assert gen.run(first + ANSWER[:21] + user(1)) == [(end, 20)]
 
 
+def test_page_boundary_gets_a_checkpoint_once_it_is_a_page_on():
+    gen = _Generator()
+    first = SYSTEM + user(0)
+    gen.run(first, ANSWER)
+    end = len(first) + len(ANSWER) - 1
+    last_page = 3 * PAGE_SIZE
+    # Less than a page on, the prompt goes in one pass
+    n = last_page + 50
+    prompt = first + ANSWER + list(range(6000, 6000 + n + 1 - len(first + ANSWER)))
+    assert gen.run(prompt) == [(end, n - end)]
+    # At a page or more, the boundary gets its own
+    gen = _Generator()
+    gen.run(first, ANSWER)
+    n = last_page + PAGE_SIZE + 50
+    prompt = first + ANSWER + list(range(6000, 6000 + n + 1 - len(first + ANSWER)))
+    assert gen.run(prompt) == [(end, n - 50 - end), (n - 50, 50)]
+
+
 def test_page_taken_by_another_job():
     gen = _Generator(max_pages = 6)
     first = SYSTEM + user(0)

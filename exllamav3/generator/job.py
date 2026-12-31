@@ -18,7 +18,7 @@ from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
 from ..util import profile_opt
 
-# A checkpoint within a prompt that takes a pass of its own has to be this many tokens past the one the job resumed from
+# A checkpoint where prompts part takes a pass of its own, so it has to be this many tokens past the one the job resumed from
 MIN_CHECKPOINT_GAIN = 32
 
 
@@ -1562,13 +1562,13 @@ class Job:
                     progress += best_match
 
             # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint,
-            # unless there is one just before it
+            # unless the job resumed from one less than a page before it: the pass costs more than taking those tokens again
             recurrent_last_page = False
             if self.generator.recurrent_cache is not None:
                 seqlen = len(seq.sequence_ids) - 1
                 last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
                 if prefill_start < last_page_b <= prefill_end and not (
-                    self.last_recurrent_checkpoint_pos == prefill_start and last_page_b - prefill_start < MIN_CHECKPOINT_GAIN
+                    self.last_recurrent_checkpoint_pos == prefill_start and last_page_b - prefill_start < PAGE_SIZE
                 ):
                     prefill_end = last_page_b
                     recurrent_last_page = True
