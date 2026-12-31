@@ -1,3 +1,4 @@
+// Changes by Jei Blanchard, (C) 2026
 #pragma once
 
 // RDNA router GEMV for m = 1..8 rows, taken by routing_gemv (routing.cu) on ROCm. Same arithmetic as
@@ -9,6 +10,7 @@
 
 #include <cuda_fp16.h>
 #include "../util.cuh"
+#include "../routing_dot.cuh"
 
 #define RG_WARPS 2
 #define RG_U 16
@@ -191,6 +193,36 @@ void routing_gemv_rdna_w16_kernel
         scores[row] = __float2half_rn(sum);
 }
 
+// Up to eight rows of the common hidden sizes: routing_gemv_kernel's arithmetic for fp16 scores, routing_gemv_f32_kernel's for fp32
+template <int M, int COLS, typename T>
+__global__ __launch_bounds__(RGF_WARPS * 32)
+void routing_gemv_rows_rdna_kernel(const half* __restrict__ x, const half* __restrict__ gate_t, T* __restrict__ scores, const int E)
+{
+    few_rows_dot<M, COLS>(x, gate_t, scores, E, blockIdx.x * RGF_WARPS);
+}
+
+template <int M, int COLS, typename T>
+static void routing_gemv_rows_rdna_launch(int m, const half* x, const half* gate_t, T* scores, int E, cudaStream_t stream)
+{
+    if constexpr (M > 1)
+        if (m < M) return routing_gemv_rows_rdna_launch<M - 1, COLS>(m, x, gate_t, scores, E, stream);
+    routing_gemv_rows_rdna_kernel<M, COLS><<<CEIL_DIVIDE(E, RGF_WARPS), RGF_WARPS * 32, 0, stream>>>(x, gate_t, scores, E);
+}
+
+template <typename T>
+static bool routing_gemv_rows_rdna_try(int m, int k, const half* x, const half* gate_t, T* scores, int E, cudaStream_t stream)
+{
+    if (m < 1 || m > 8) return false;
+    switch (k)
+    {
+        case 2048: routing_gemv_rows_rdna_launch<8, 32>(m, x, gate_t, scores, E, stream); return true;
+        case 2560: routing_gemv_rows_rdna_launch<8, 40>(m, x, gate_t, scores, E, stream); return true;
+        case 3072: routing_gemv_rows_rdna_launch<8, 48>(m, x, gate_t, scores, E, stream); return true;
+        case 4096: routing_gemv_rows_rdna_launch<8, 64>(m, x, gate_t, scores, E, stream); return true;
+        default: return false;
+    }
+}
+
 #define RGW_U 8
 
 // Launches the router GEMV for hidden (m, k) against gate_t (E, k) into scores (m, E); false when the call is
@@ -212,6 +244,7 @@ static inline bool routing_gemv_rdna_try(const at::Tensor& hidden, const at::Ten
         routing_gemv_rdna_w16_kernel<RGW_U><<<CEIL_DIVIDE(E, RGW_WARPS), RGW_WARPS * 32, smem_w, stream>>>(xp, wp, sp, k, E);
         return true;
     }
+    if (routing_gemv_rows_rdna_try(m, k, xp, wp, sp, E, stream)) return true;
     const dim3 grid(CEIL_DIVIDE(E, RG_WARPS));
     const dim3 block(RG_WARPS * 32);
     if (m == 1)      routing_gemv_rdna_kernel<1><<<grid, block, 0, stream>>>(xp, wp, sp, k, E, m);

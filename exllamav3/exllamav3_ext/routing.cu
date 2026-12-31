@@ -1144,7 +1144,8 @@ static void routing_proj_f32
     cuda_check(cudaPeekAtLastError());
     return;
 #else
-    if (R == 1)
+    if (R <= RGEMV_ROWS_MAX && routing_gemv_rows_rdna_try((int) R, k, (const half*) hidden.data_ptr(), (const half*) gate_t.data_ptr(), (float*) scores.data_ptr(), E, stream)) {}
+    else if (R == 1)
     {
         routing_gemv_f32_kernel<<<CEIL_DIVIDE(E, RGEMV_WARPS), RGEMV_WARPS * 32, 0, stream>>>
         (
