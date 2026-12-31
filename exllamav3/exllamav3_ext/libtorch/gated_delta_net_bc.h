@@ -241,6 +241,8 @@ py::class_<BC_GatedDeltaNetSplit, std::shared_ptr<BC_GatedDeltaNetSplit>>(m, "BC
     py::arg("z_xh"),
     py::arg("o_xh")
 )
+.def("set_step", &BC_GatedDeltaNetSplit::set_step)
+.def("run_step", &BC_GatedDeltaNetSplit::run_step)
 .def("run_bszN", &BC_GatedDeltaNetSplit::run_bszN,
     py::arg("x"), py::arg("y"), py::arg("conv_state"), py::arg("recurrent_state"), py::arg("slots"),
     py::arg("slots_scan"), py::arg("history"), py::arg("slots_in") = py::none(),

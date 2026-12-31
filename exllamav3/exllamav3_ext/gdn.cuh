@@ -423,7 +423,9 @@ struct RewindLayer
 // Rewind one sequence in every given layer after a speculative pass of last_history + 1 tokens, keeping
 // all but the last num_tokens: batched_conv_rewind per device, and unless the whole pass is kept,
 // batched_scan_replay from base_row into scratch_row per device and kernel geometry. (bsz, seqlen,
-// tstride) is the shape the staged rows were written in, spec_row the sequence's batch row in it
+// tstride) is the shape the staged rows were written in, spec_row the sequence's batch row in it.
+// scanned: the pass itself left the state after all of it in scratch_row, otherwise it is replayed
+// however much is kept
 void rewind_recurrent_layers
 (
     std::vector<RewindLayer> const& layers,
@@ -435,7 +437,8 @@ void rewind_recurrent_layers
     int seqlen,
     int tstride,
     int base_row,
-    int scratch_row
+    int scratch_row,
+    bool scanned = true
 );
 
 // kind: 0 = gated delta rule, 1 = Mamba2, 2 = KDA (channelwise decay; requires 128x128 heads)
