@@ -12,6 +12,7 @@
 #include "../quant/exl3_gemm.cuh"
 #if defined(USE_ROCM)
 #include "../rocm/qsa_prefill.cuh"
+#include "../rocm/weights_ahead.cuh"
 #endif
 #include "../hgemm.cuh"
 #include "../rope.cuh"
@@ -22,6 +23,7 @@
 #include "../dsa_topk.cuh"
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
+#include "../routing.cuh"
 
 // Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
 // residual site hands over its three normed mixes)
@@ -207,6 +209,7 @@ BC_Attention::BC_Attention
 void BC_Attention::set_qsa
 (
     std::shared_ptr<BC_LinearEXL3> _qk_proj,
+    std::shared_ptr<BC_LinearFP16> _qk_proj_fp16,
     at::Tensor _q_norm_w,
     at::Tensor _k_norm_w,
     float _norm_eps,
@@ -218,10 +221,11 @@ void BC_Attention::set_qsa
     at::Tensor _pool_plane
 )
 {
-    TORCH_CHECK(_qk_proj, "BC_Attention: QSA requires a quantized index_qk projection");
+    TORCH_CHECK((_qk_proj != nullptr) != (_qk_proj_fp16 != nullptr), "BC_Attention: QSA requires one index_qk projection");
     qsa = true;
     qsa_dsa = false;
     qsa_qk_proj = std::move(_qk_proj);
+    qsa_qk_proj_fp16 = std::move(_qk_proj_fp16);
     qsa_q_norm_w = std::move(_q_norm_w);
     qsa_k_norm_w = std::move(_k_norm_w);
     qsa_norm_eps = _norm_eps;
@@ -434,12 +438,12 @@ void BC_Attention::configure_slot
     s.block_n = block_n;
     s.splits_cap = splits_cap;
 
-    if (hidden_size_padded != hidden_size || g_weight || qsa_dsa)
+    if (hidden_size_padded != hidden_size || g_weight || qsa_dsa || qsa_qk_proj_fp16)
     {
         // Zero-padded staging for the projection input (also required for an fp16 gate or
         // DSAIndexer: captured cublas nodes read a static input). The pad columns of xp are
         // zeroed python-side at configure and never written after
-        TORCH_CHECK(xp, "BC_Attention: padded hidden size, fp16 gate, or DSAIndexer requires the xp static");
+        TORCH_CHECK(xp, "BC_Attention: padded hidden size, fp16 gate or index_qk projection, or DSAIndexer requires the xp static");
         s.xp = xp.value();
         TORCH_CHECK(s.xp.is_contiguous(), "BC_Attention: statics must be contiguous");
         TORCH_CHECK(s.xp.size(0) >= R && s.xp.size(1) == hidden_size_padded, "BC_Attention: bad xp shape");
@@ -853,9 +857,9 @@ void BC_Attention::run_gr
     // works at the padded width (the projections' actual K). An fp16 gate also stages: the
     // gate gemm is a captured cublas node with no patchable sites, so its input must be static
     const int hs = hidden_size_padded;
-    TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && !qsa_dsa && k_proj && v_proj),
+    TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && !qsa_dsa && !qsa_qk_proj_fp16 && k_proj && v_proj),
                 "BC_Attention: separate inputs need unpadded, unstaged inputs and separate k/v projections");
-    if (hs != hidden_size || g_weight || qsa_dsa)
+    if (hs != hidden_size || (graph && (g_weight || qsa_dsa || qsa_qk_proj_fp16)))
     {
         at::Tensor xp2 = s.xp.narrow(0, 0, R);
         copy2d_gr(x2, xp2, graph);
@@ -1214,13 +1218,34 @@ void BC_Attention::run_gr
     }
     else if (qsa)
     {
-        if (!(use_qkv && qkv_has_qsa))
+        if (qsa_qk_proj_fp16)
+        {
+            #if defined(USE_ROCM)
+                // hipBLAS needs several times as long for a few rows
+                const bool few_rows = !graph && R <= 8;
+            #else
+                const bool few_rows = false;
+            #endif
+            if (few_rows)
+            {
+                if (!qsa_qk_t.defined()) qsa_qk_t = qsa_qk_proj_fp16->weight.t().contiguous();
+                #if defined(USE_ROCM)
+                    const WeightsRange read = {qsa_qk_t.data_ptr(), qsa_qk_t.nbytes()};
+                    weights_ahead_read(x2.get_device(), &read, 1);
+                #endif
+                routing_gemv(x2, qsa_qk_proj_fp16->weight, qsa_qk_t, c10::nullopt, c10::nullopt, s.qsa_qk, stream);
+            }
+            else
+                hgemm_gr(x2, qsa_qk_proj_fp16->weight, s.qsa_qk, graph);
+            if (active_lora) qsa_qk_proj_fp16->lora_gr(x2, s.qsa_qk, graph);
+        }
+        else if (!(use_qkv && qkv_has_qsa))
         {
             exl3_gemm_gr(x2, qsa_qk_proj->trellis, s.qsa_qk, qsa_qk_proj->suh,
                          xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs}),
                          qsa_qk_proj->svh, -1, qsa_qk_proj->mcg, qsa_qk_proj->mul1, 0, graph);
         }
-        if (active_lora) qsa_qk_proj->lora_gr(x2, s.qsa_qk, graph);
+        if (active_lora && qsa_qk_proj) qsa_qk_proj->lora_gr(x2, s.qsa_qk, graph);
         if (s.qsa_fused_prep)
         {
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
@@ -1665,7 +1690,7 @@ void BC_Attention::run
     // Padded hidden dim or fp16 gate: x feeds the staging copy at the head of the graph and the
     // projections read the (static) buffer; otherwise the projections read x directly
     bool padded = hidden_size_padded != hidden_size;
-    bool staged = padded || g_weight.has_value() || qsa_dsa;
+    bool staged = padded || g_weight.has_value() || qsa_dsa || qsa_qk_proj_fp16;
     void* xptr = staged ? s.xp.data_ptr() : (void*) x.data_ptr();
     if (staged)
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
@@ -1836,9 +1861,11 @@ void BC_Attention::run
     }
     else if (qsa)
     {
-        if (!(use_qkv && qkv_has_qsa))
+        if (!qsa_qk_proj_fp16 && !(use_qkv && qkv_has_qsa))
             params.emplace_back(GP_gemm_A, xptr);
-        if (active_lora && qsa_qk_proj->has_lora())
+        if (active_lora && qsa_qk_proj_fp16 && qsa_qk_proj_fp16->has_lora())
+            qsa_qk_proj_fp16->lora_args(params, xptr, s.qsa_qk.data_ptr());
+        if (active_lora && qsa_qk_proj && qsa_qk_proj->has_lora())
             qsa_qk_proj->lora_args(params, xptr, s.qsa_qk.data_ptr());
         if (s.qsa_fused_prep)
         {

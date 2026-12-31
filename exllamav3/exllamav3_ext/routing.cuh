@@ -121,6 +121,17 @@ void routing_std
     const c10::optional<at::Tensor>& gate_sb
 );
 
+void routing_gemv
+(
+    const at::Tensor& hidden,
+    const at::Tensor& gate,
+    const c10::optional<at::Tensor>& gate_t,
+    const c10::optional<at::Tensor>& gate_i8,
+    const c10::optional<at::Tensor>& gate_sb,
+    at::Tensor& scores,
+    cudaStream_t stream
+);
+
 void routing_std_logits
 (
     at::Tensor scores,
