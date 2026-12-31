@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #include "gr_prefill.cuh"
 #include <ATen/ops/empty.h>
 #include <c10/cuda/CUDAGuard.h>

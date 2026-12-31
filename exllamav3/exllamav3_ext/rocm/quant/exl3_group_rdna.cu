@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #include <cuda_fp16.h>
 #include "exl3_group_kernel_rdna.cuh"
 #include <cstdlib>

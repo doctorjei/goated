@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 py::class_<BC_DFlash2Round, std::shared_ptr<BC_DFlash2Round>>(m, "BC_DFlash2Round").def
 (
     py::init<

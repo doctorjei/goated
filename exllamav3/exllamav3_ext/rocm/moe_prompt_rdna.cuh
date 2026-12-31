@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #pragma once
 
 // RDNA3: softmax router of a prompt pass and the gate of the shared expert in one launch, on the matrix cores.

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described below, the gufo contributors. MIT License
+
 #include <cuda_fp16.h>
 #include "head_screen.cuh"
 #include <cstring>

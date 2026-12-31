@@ -1,3 +1,5 @@
+# Changes by Jei Blanchard, (C) 2026
+
 from __future__ import annotations
 from typing_extensions import override
 import torch

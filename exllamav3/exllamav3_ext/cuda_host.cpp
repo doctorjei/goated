@@ -1,3 +1,5 @@
+// Changes by Jei Blanchard, (C) 2026
+
 #include "cuda_host.h"
 #include <chrono>
 #include <thread>

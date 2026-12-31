@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #include "weights_ahead.cuh"
 #include <algorithm>
 #include <cstdlib>

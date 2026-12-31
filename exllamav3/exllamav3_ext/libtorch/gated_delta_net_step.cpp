@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #include <Python.h>
 #include "gated_delta_net.h"
 #include "exl3_group.h"

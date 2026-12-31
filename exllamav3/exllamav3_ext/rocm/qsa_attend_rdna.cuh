@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described below, the gufo contributors. MIT License
+
 #pragma once
 
 // Included by qsa_prefill.cu, whose helpers and dimensions it uses.

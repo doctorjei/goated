@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 from __future__ import annotations
 from typing_extensions import override
 import os

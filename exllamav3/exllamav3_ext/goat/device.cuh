@@ -1,7 +1,9 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #pragma once
 
-// What the Goat kernels need from the GPU they are built for. They are our own from goated-halo, written for RDNA 3.5, and
-// kept as they are there; everything that differs between AMD and NVIDIA is in this file.
+// What the Goat kernels need from the GPU they are built for. They were written for RDNA 3.5; everything that differs between AMD
+// and NVIDIA is in this file.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

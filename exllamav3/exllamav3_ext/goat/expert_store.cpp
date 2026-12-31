@@ -1,4 +1,5 @@
-// See expert_store.hpp for the origin and license of the caching rules
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described in expert_store.hpp, the gufo contributors. MIT
+// License
 
 #include <torch/extension.h>
 #include <ATen/ops/empty.h>

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described below, the gufo contributors. MIT License
+
 #pragma once
 
 // Q6_K output layer on the integer matrix units of RDNA3 (gfx11). Ported from Gufo (license below),

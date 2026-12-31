@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #pragma once
 
 // Included by ple.cu, after ple_decode_fused_kernel, the kernel for one token that this one extends.

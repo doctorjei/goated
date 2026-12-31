@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 import os
 import pytest
 from exllamav3.ext import exllamav3_ext as ext

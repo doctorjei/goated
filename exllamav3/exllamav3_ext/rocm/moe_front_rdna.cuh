@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 #pragma once
 
 // RDNA: everything a MoE layer computes before its routed experts, for the few tokens of a decode step, in two launches: the

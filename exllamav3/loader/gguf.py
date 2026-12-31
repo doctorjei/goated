@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 from __future__ import annotations
 import math
 import os
@@ -7,7 +9,7 @@ import torch
 from .safetensors import SafetensorsCollection, convert_dtype
 
 """
-Goated GGUF files as a tensor collection: the tensors keep the names ExLlamaV3's modules ask for, so nothing past
+GGUF files with Goat experts as a tensor collection: the tensors keep the names ExLlamaV3's modules ask for, so nothing past
 the loader knows about the container. A subset of GGUF on purpose; anything outside it is refused by name.
 
 - EXL3 tensors are the bytes of ExLlamaV3's own trellis, and Goat experts are one slab each: both are read in place,
@@ -183,7 +185,7 @@ class GGUFCollection(SafetensorsCollection):
 
     @staticmethod
     def find(directory: str) -> str | None:
-        """The model file of a directory that has a Goated GGUF and no safetensors weights of the model"""
+        """The model file of a directory that has a GGUF file with Goat experts and no safetensors weights of the model"""
         files = os.listdir(directory)
         if any(f.startswith("model") and f.endswith(".safetensors") for f in files):
             return None

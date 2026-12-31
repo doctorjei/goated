@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described below, the gufo contributors. MIT License
+
 #pragma once
 
 // For kernels that do in one launch what took several. The work of a phase is a list of items that the running blocks take

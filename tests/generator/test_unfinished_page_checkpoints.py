@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 """
 Checkpoints of recurrent states in the middle of a page: at the end of a job's output, for a prompt that continues it, and
 where a prompt parts from two earlier ones. Real Job and PageTable logic with the stub generator of test_cache_salt.

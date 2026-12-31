@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Jei Blanchard, MIT License (see LICENSE)
+
 from __future__ import annotations
 import os
 import torch

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described below, the gufo contributors. MIT License
+
 #pragma once
 
 // The caching rules (Entry, keep, the admission of long passes and the lists of victims, here and in expert_store.cpp) are ported
