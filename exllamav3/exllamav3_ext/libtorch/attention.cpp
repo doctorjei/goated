@@ -1627,7 +1627,6 @@ void BC_Attention::run
     bool use_lora
 )
 {
-    py::gil_scoped_release release;
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 

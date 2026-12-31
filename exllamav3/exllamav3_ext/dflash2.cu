@@ -6,6 +6,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include "util.h"
 #include "util.cuh"
+#include "reduction.cuh"
 
 // DFlash2 grouped dynamic causal convolution over a draft block (dflash.model
 // _grouped_dynamic_convolve):
@@ -390,7 +391,9 @@ void dflash2_topk_kernel
     int* __restrict__ part_ix,        // [bsz * rows, splits, K] scratch
     int* __restrict__ counters,       // [bsz * rows], zero on entry, zero on exit
     float* __restrict__ values,       // [bsz, rows, K]
-    int64_t* __restrict__ indices     // [bsz, rows, K]
+    int64_t* __restrict__ indices,    // [bsz, rows, K]
+    const int tail,                   // columns from here on stand for the tokens tail_shift further
+    const int tail_shift
 )
 {
     constexpr int VEC = 16 / sizeof(T);        // elements per 16-byte load
@@ -479,7 +482,7 @@ void dflash2_topk_kernel
     {
         int64_t o = (int64_t) row_id * K + t;
         values[o] = o_v[t];
-        indices[o] = o_ix[t];
+        indices[o] = o_ix[t] + (o_ix[t] >= tail ? tail_shift : 0);
     }
     if (t == 0) counters[row_id] = 0;
 }
@@ -488,6 +491,8 @@ void dflash2_topk_kernel
 logits:  (bsz, rows, >= vocab) fp16 or fp32, unit stride along the vocab dim (views allowed)
 vocab:   number of valid columns
 values:  (bsz, rows, K) fp32, indices: (bsz, rows, K) int64; K in {8, 16, 32}
+tail, tail_id: the columns from tail on are the tokens from tail_id on (a prefix of the vocabulary and its last tokens)
+counters: (bsz * rows) int32, all zero, which they are again afterwards; made here when not given
 */
 
 void dflash2_topk
@@ -498,6 +503,22 @@ void dflash2_topk
     double softcap,
     at::Tensor& values,
     at::Tensor& indices
+)
+{
+    dflash2_topk_tail(logits, vocab, scale, softcap, values, indices, vocab, vocab, c10::nullopt);
+}
+
+void dflash2_topk_tail
+(
+    const at::Tensor& logits,
+    int64_t vocab,
+    double scale,
+    double softcap,
+    at::Tensor& values,
+    at::Tensor& indices,
+    int64_t tail,
+    int64_t tail_id,
+    const c10::optional<at::Tensor>& counters_
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(logits.device());
@@ -534,13 +555,15 @@ void dflash2_topk
     auto opts_i = at::TensorOptions().dtype(at::kInt).device(logits.device());
     at::Tensor part_v = at::empty({(int64_t) num_rows * splits * k}, opts_f);
     at::Tensor part_ix = at::empty({(int64_t) num_rows * splits * k}, opts_i);
-    at::Tensor counters = at::zeros({num_rows}, opts_i);
+    TORCH_CHECK(!counters_ || (counters_.value().dtype() == at::kInt && counters_.value().numel() >= num_rows && counters_.value().is_contiguous()),
+                "dflash2_topk: counters must be contiguous int32, one per row");
+    at::Tensor counters = counters_ ? counters_.value() : at::zeros({num_rows}, opts_i);
 
     #define LAUNCH(T, K, E) \
         dflash2_topk_kernel<T, K, E><<<num_rows * splits, TOPK_THREADS, 0, stream>>> \
         ((const T*) logits.data_ptr(), logits.stride(0), logits.stride(1), rows, splits, (int) vocab, (float) scale, (float) softcap, \
          (float*) part_v.data_ptr(), (int*) part_ix.data_ptr(), (int*) counters.data_ptr(), \
-         (float*) values.data_ptr(), (int64_t*) indices.data_ptr());
+         (float*) values.data_ptr(), (int64_t*) indices.data_ptr(), (int) tail, (int) (tail_id - tail));
     #define LAUNCH_E(T, K) if (E == 16) { LAUNCH(T, K, 16) } else { LAUNCH(T, K, 32) }
     #define LAUNCH_K(T) \
         if (k == 8) { LAUNCH_E(T, 8) } else if (k == 16) { LAUNCH_E(T, 16) } else { LAUNCH_E(T, 32) }
@@ -550,3 +573,5 @@ void dflash2_topk
     #undef LAUNCH
     cuda_check(cudaPeekAtLastError());
 }
+
+#include "dflash2_ring.cuh"

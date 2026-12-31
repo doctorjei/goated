@@ -95,6 +95,9 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     use_moe = True
     # transformers leaves the indexer keys without defaults here
     indexer_defaults = {}
+    # Byte-level BPE numbers its tokens in the order of the merges, so the first ones are the frequent ones: these make up
+    # ~99.8% of English code and prose. A drafter may choose among them alone (DFlash2Round)
+    draft_vocab_size = 98304
 
     def __init__(
         self,

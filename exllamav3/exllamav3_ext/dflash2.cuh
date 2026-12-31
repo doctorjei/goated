@@ -1,6 +1,9 @@
 #pragma once
 
+#include <vector>
 #include <ATen/Tensor.h>
+
+#define DFLASH2_MAX_LAYERS 16
 
 void dflash2_dynconv
 (
@@ -32,4 +35,30 @@ void dflash2_topk
     double softcap,
     at::Tensor& values,
     at::Tensor& indices
+);
+
+void dflash2_topk_tail
+(
+    const at::Tensor& logits,
+    int64_t vocab,
+    double scale,
+    double softcap,
+    at::Tensor& values,
+    at::Tensor& indices,
+    int64_t tail,
+    int64_t tail_id,
+    const c10::optional<at::Tensor>& counters_
+);
+
+void dflash2_ring_write
+(
+    const at::Tensor& kv,
+    const std::vector<at::Tensor>& k_rings,
+    const std::vector<at::Tensor>& v_rings,
+    const std::vector<at::Tensor>& k_norms,
+    const at::Tensor& inv_freq,
+    int64_t row,
+    int64_t position,
+    float attn_factor,
+    float eps
 );
