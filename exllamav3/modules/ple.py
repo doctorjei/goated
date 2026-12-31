@@ -155,6 +155,8 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
+# Prompt passes of one sequence through the two kernels of ple_forward_streams_prefill
+_ple_prefill_fast = os.environ.get("EXL3_PLE_PREFILL", "1") != "0"
 _ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"
 
 
@@ -585,6 +587,25 @@ class PLELayer(Module):
             sub = _ple_sub_range if _ple_sub_range > 0 else seq
             slabs = [(0, seq)] if bsz > 1 or seq <= sub else [(t0, min(t0 + sub, seq)) for t0 in range(0, seq, sub)]
             cs = conv_state.contiguous() if conv_state is not None else None
+            if _ple_prefill_fast and bsz == 1 and D % 4 == 0 and self.conv_w.is_contiguous() \
+                    and self.norm_key.weight.dtype == self.norm_query.weight.dtype == self.norm_conv.weight.dtype \
+                    and self.norm_key.weight.dtype in (torch.half, torch.bfloat16):
+                # Only the last columns of the conv stream come back: the state, and the new ones for a history
+                keep = params.get("ple_keep_rows")
+                cs = cs[0] if cs is not None else None
+                for t0, t1 in slabs:
+                    n = self.conv_state_len + (t1 - t0 if params.get("recurrent_history", False) else 0)
+                    tail = torch.empty((H * D, n), dtype = torch.half, device = streams.device)
+                    ext.ple_forward_streams_prefill(
+                        streams[0, t0:t1], emb[0, t0:t1],
+                        self.key_proj.inner.staged_weight(), self.value_proj.inner.staged_weight(),
+                        self.norm_key.weight.data, self.norm_query.weight.data, self.norm_conv.weight.data, self.conv_w,
+                        cs, keep[0, t0:t1].contiguous() if keep is not None else None,
+                        self.norm_key.rms_norm_eps, self.norm_key.constant_bias, self.gate_scale, self.conv_dilation,
+                        tail,
+                    )
+                    cs = tail[:, n - self.conv_state_len:]
+                return None, tail.unsqueeze(0)
             delta = None
             for t0, t1 in slabs:
                 if delta is None or delta.shape[1] != t1 - t0:
