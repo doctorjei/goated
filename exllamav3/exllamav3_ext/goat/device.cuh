@@ -1,8 +1,7 @@
 #pragma once
 
-// What the Goat kernels need from the GPU they are built for. The kernels come from the Gufo engine
-// (goated-halo, RDNA 3.5) and are kept as they are there; everything that differs between AMD and NVIDIA
-// is in this file. The AMD side is the original code of each helper.
+// What the Goat kernels need from the GPU they are built for. They are our own from goated-halo, written for RDNA 3.5, and
+// kept as they are there; everything that differs between AMD and NVIDIA is in this file.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace gufo::models::qwen4exp::rocm {
+namespace goat {
 
 #if defined(USE_ROCM)
 
@@ -191,4 +190,4 @@ __device__ __forceinline__ void MatrixMultiply(v8f& acc, const WeightPart& a, co
 
 #endif
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace goat

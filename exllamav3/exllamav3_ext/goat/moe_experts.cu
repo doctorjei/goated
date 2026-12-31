@@ -21,7 +21,7 @@
 // kMaxDecodeTokens tokens have kernels of their own, whose workgroups own
 // whole tiles, if their experts are stored rotated.
 
-namespace gufo::models::qwen4exp::rocm {
+namespace goat {
 namespace {
 
 constexpr int kThreads = 256;
@@ -1412,7 +1412,7 @@ void AllowShared(K* kernel, std::size_t bytes) {
 #endif
 }
 
-#define GUFO_EXPERT_LAUNCH(kernel, hidden, type, width, grid, a, stream, ...) \
+#define GOAT_EXPERT_LAUNCH(kernel, hidden, type, width, grid, a, stream, ...) \
   (WithExpertFormat<hidden>(ExpertFormats{}, type, width,                     \
                             [&]<int NB, class F>() {                          \
                               kernel<NB, F __VA_OPT__(, ) __VA_ARGS__>        \
@@ -1420,7 +1420,7 @@ void AllowShared(K* kernel, std::size_t bytes) {
                             }) &&                                             \
    cudaGetLastError() == cudaSuccess)
 
-#define GUFO_TILE_LAUNCH(kernel, hidden, type, width, grid, threads, shared, \
+#define GOAT_TILE_LAUNCH(kernel, hidden, type, width, grid, threads, shared, \
                          a, stream)                                          \
   (WithExpertFormat<hidden>(ExpertFormats{}, type, width,                    \
                             [&]<int NB, class F>() {                         \
@@ -1474,16 +1474,16 @@ bool I4rGateUp(const I4rExpertArgs& a, cudaStream_t stream) {
       RotateInputKernel<false><<<(blocks + 7) / 8, 256, 0, stream>>>(a, blocks);
     const std::uint32_t grid = (a.ff / 128) * items;
     return tile == 128
-               ? GUFO_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
+               ? GOAT_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
                                     a.hidden, grid, a, stream, 128)
-               : GUFO_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
+               : GOAT_EXPERT_LAUNCH(GateUpPromptKernel, true, a.gate_type,
                                     a.hidden, grid, a, stream, 64);
   }
   if (DecodeTiles(a))
-    return GUFO_TILE_LAUNCH(GateUpTileKernel, true, a.gate_type, a.hidden,
+    return GOAT_TILE_LAUNCH(GateUpTileKernel, true, a.gate_type, a.hidden,
                             a.n_tokens * a.used * (a.ff / 128), kGateUpThreads,
                             GateUpSharedBytes<NB>(a.n_tokens), a, stream);
-  return GUFO_EXPERT_LAUNCH(GateUpKernel, true, a.gate_type, a.hidden,
+  return GOAT_EXPERT_LAUNCH(GateUpKernel, true, a.gate_type, a.hidden,
                             a.n_tokens * a.used * (a.ff / 32), a, stream);
 }
 
@@ -1498,7 +1498,7 @@ bool I4rDown(const I4rExpertArgs& a, cudaStream_t stream) {
     const bool rot = a.rotated_slots && rotated;
     const std::uint32_t grid = (a.hidden / kTileRows) * items;
     const auto down = [&]<int kTok, bool kRot>() {
-      return GUFO_EXPERT_LAUNCH(DownPromptKernel, false, a.down_type, a.ff,
+      return GOAT_EXPERT_LAUNCH(DownPromptKernel, false, a.down_type, a.ff,
                                 grid, a, stream, kTok, true, kRot);
     };
     const bool launched = tile == 128
@@ -1520,10 +1520,10 @@ bool I4rDown(const I4rExpertArgs& a, cudaStream_t stream) {
     return cudaGetLastError() == cudaSuccess;
   }
   if (DecodeTiles(a))
-    return GUFO_TILE_LAUNCH(
+    return GOAT_TILE_LAUNCH(
         DownTileKernel, false, a.down_type, a.ff, a.hidden / 128, kDownThreads,
         DownSharedBytes<NB>(a.n_tokens * a.used), a, stream);
-  return GUFO_EXPERT_LAUNCH(DownKernel, false, a.down_type, a.ff,
+  return GOAT_EXPERT_LAUNCH(DownKernel, false, a.down_type, a.ff,
                             a.n_tokens * (a.hidden / 128) * a.used * 2, a,
                             stream);
 }
@@ -1591,4 +1591,4 @@ bool RouterNearMisses(const float* logits, std::uint32_t stride,
   return cudaGetLastError() == cudaSuccess;
 }
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace goat

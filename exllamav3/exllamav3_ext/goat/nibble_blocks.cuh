@@ -1,11 +1,10 @@
-#ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_NIBBLE_BLOCKS_HIP_HPP_
-#define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_NIBBLE_BLOCKS_HIP_HPP_
+#pragma once
 
 #include <cstdint>
 
 #include "device.cuh"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace goat {
 
 // Blocks of 128 four-bit codes in 64 bytes: byte b holds value b in its low
 // nibble and value 64 + b in its high one. A code c counts as c - 8. Four
@@ -70,6 +69,5 @@ __device__ __forceinline__ v16h DecodeK16(u32x4 c, bool high, half2_t scale,
 }
 #endif
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace goat
 
-#endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_NIBBLE_BLOCKS_HIP_HPP_

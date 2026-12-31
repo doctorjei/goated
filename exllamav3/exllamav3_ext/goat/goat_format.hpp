@@ -1,5 +1,4 @@
-#ifndef GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_
-#define GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_
+#pragma once
 
 #include <array>
 #include <cstddef>
@@ -7,7 +6,7 @@
 
 #include "format_ids.hpp"
 
-namespace gufo::quant {
+namespace goat::quant {
 
 // Goat (Gain-Offset-Angle Tensor): 4-bit or 3-bit codes with a 6-bit gain and
 // a 6-bit offset per group of 2^n weights, in slabs of one matrix each. For a
@@ -94,6 +93,5 @@ struct GoatLayout {
 /// Registers these formats (tensor_format.hpp). Repeating it is harmless.
 void RegisterGoatFormats();
 
-}  // namespace gufo::quant
+}  // namespace goat::quant
 
-#endif  // GUFO_RUNTIME_QUANT_GOAT_FORMAT_HPP_

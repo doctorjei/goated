@@ -7,7 +7,7 @@
 #include "../routing.cuh"
 #include <ATen/ops/empty.h>
 
-namespace moe = gufo::models::qwen4exp::rocm;
+namespace moe = goat;
 
 static constexpr int64_t MOE_TOKENS = 8, SCRATCH_TENSORS = 15;
 

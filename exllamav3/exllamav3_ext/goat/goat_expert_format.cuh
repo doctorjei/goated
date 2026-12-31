@@ -1,10 +1,9 @@
-#ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_GOAT_EXPERT_FORMAT_HIP_HPP_
-#define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_GOAT_EXPERT_FORMAT_HIP_HPP_
+#pragma once
 
 #include "goat_format.hpp"
 #include "nibble_blocks.cuh"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace goat {
 
 /// A word or vector of codes, kept out of the caches with kNontemporal.
 template<bool kNontemporal, class T>
@@ -16,7 +15,7 @@ __device__ __forceinline__ T LoadCodes(Global<T>* p) {
 }
 
 /// The codes of a quarter of a block as stored, and as the nibbles that
-/// nibble_blocks.hip.hpp takes.
+/// nibble_blocks.cuh takes.
 template<int kBits>
 struct GoatCodes;
 
@@ -69,8 +68,8 @@ struct NibbleOperands {
   }
 };
 
-/// Goat experts (goat_format.hpp) for the kernels of i4r_experts.hip.cpp (the
-/// interface is in expert_formats.hip.hpp). With g and o a group's gain and
+/// Goat experts (goat_format.hpp) for the kernels of moe_experts.cu (the
+/// interface is in expert_formats.cuh). With g and o a group's gain and
 /// offset times their masters, a weight is g * (code - c) + (c g - o), c the
 /// middle code: a scale for the centered code, and a bias, which a dot product
 /// applies to the group's input sum.
@@ -412,6 +411,5 @@ struct Goat {
 #endif
 };
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace goat
 
-#endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_GOAT_EXPERT_FORMAT_HIP_HPP_

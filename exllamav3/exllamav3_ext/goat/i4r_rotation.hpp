@@ -1,9 +1,8 @@
-#ifndef GUFO_RUNTIME_QUANT_I4R_ROTATION_HPP_
-#define GUFO_RUNTIME_QUANT_I4R_ROTATION_HPP_
+#pragma once
 
 #include <cstddef>
 
-namespace gufo::quant {
+namespace goat::quant {
 
 // Rotated formats (Goat, EXL3) store M, a weight matrix in a Hadamard-rotated
 // basis. The weight it stands for is W = diag(sv) * Hn * M * Hn * diag(su),
@@ -25,6 +24,5 @@ void RotateBlocks(float* data, std::size_t count) noexcept;
 void RotatedGemv(const float* m, std::size_t n_out, std::size_t n_in,
                  const float* x, const float* su, const float* sv, float* y);
 
-}  // namespace gufo::quant
+}  // namespace goat::quant
 
-#endif  // GUFO_RUNTIME_QUANT_I4R_ROTATION_HPP_

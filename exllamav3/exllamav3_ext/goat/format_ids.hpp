@@ -1,10 +1,9 @@
-#ifndef GUFO_RUNTIME_QUANT_FORMAT_IDS_HPP_
-#define GUFO_RUNTIME_QUANT_FORMAT_IDS_HPP_
+#pragma once
 
 #include <cstdint>
 #include <string>
 
-namespace gufo::quant {
+namespace goat::quant {
 
 // GGUF tensor types of this project's formats: a code in the low byte and a
 // subcode in the high byte, whose high nibble is the bits per value and whose
@@ -43,6 +42,5 @@ inline constexpr std::uint32_t kExl3b5 = FormatId(kExl3, 5);
   return code == kExl3 ? "EXL3-" + bits + "b" : std::string{};
 }
 
-}  // namespace gufo::quant
+}  // namespace goat::quant
 
-#endif  // GUFO_RUNTIME_QUANT_FORMAT_IDS_HPP_

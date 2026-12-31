@@ -1,5 +1,4 @@
-#ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_ROCM_I4R_EXPERTS_HPP_
-#define GUFO_MODELS_QWEN38_FLASH_NEXT_ROCM_I4R_EXPERTS_HPP_
+#pragma once
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -7,9 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace gufo::models::qwen4exp::rocm {
+namespace goat {
 
-/// Routed experts in the formats of expert_formats.hip.hpp, rotated ones
+/// Routed experts in the formats of expert_formats.cuh, rotated ones
 /// (i4r_rotation.hpp) included, for a batch of tokens: one launch for gate and
 /// up of every selected expert, one for down with the weighted combine and the
 /// gated shared expert. Each expert is one slab, as the files hold them. Ids
@@ -67,7 +66,7 @@ struct I4rExpertArgs {
   const std::uint8_t* const* gate_table{nullptr};
   const std::uint8_t* const* up_table{nullptr};
   const std::uint8_t* const* down_table{nullptr};
-  /// The GGUF types of gate and up, and of down (expert_formats.hip.hpp).
+  /// The GGUF types of gate and up, and of down (expert_formats.cuh).
   std::uint32_t gate_type{0};
   std::uint32_t down_type{0};
 };
@@ -105,6 +104,5 @@ struct I4rExpertArgs {
                                     std::uint32_t count, std::int32_t* out,
                                     cudaStream_t stream);
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace goat
 
-#endif  // GUFO_MODELS_QWEN38_FLASH_NEXT_ROCM_I4R_EXPERTS_HPP_

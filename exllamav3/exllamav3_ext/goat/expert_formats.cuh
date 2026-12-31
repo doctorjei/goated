@@ -1,5 +1,4 @@
-#ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
-#define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
+#pragma once
 
 #include <cstddef>
 #include <type_traits>
@@ -7,9 +6,9 @@
 
 #include "goat_expert_format.cuh"
 
-namespace gufo::models::qwen4exp::rocm {
+namespace goat {
 
-// The formats the expert kernels (i4r_experts.hip.cpp) run. A kernel is
+// The formats the expert kernels (moe_experts.cu) run. A kernel is
 // a template over a format and knows nothing else about it; a new format is a
 // struct with the members below and a line in ExpertFormats. All decode at
 // compile time: a kernel is built per format.
@@ -103,6 +102,5 @@ bool WithExpertFormat(FormatList<Entries...>, std::uint32_t type,
   return (entry.template operator()<Entries>() || ...);
 }
 
-}  // namespace gufo::models::qwen4exp::rocm
+}  // namespace goat
 
-#endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_EXPERT_FORMATS_HIP_HPP_
