@@ -146,7 +146,7 @@ class TransformerBlock(Module):
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
         # A deferred mHC apply_ (hyperconnections.hc_flush) lands before its streams move to another device
-        if "hc_pending" in params and x.device != self.device:
+        if x.device != self.device:
             hc_flush(params)
         return super().prepare_for_device(x, params)
 
@@ -383,7 +383,7 @@ class TransformerBlock(Module):
 
         # A monkey-patched Module.forward (steering, activation capture) expects the returned
         # tensor to carry this block's completed residual, not an unapplied params["hc_pending"]
-        if "forward" in self.__dict__ and "hc_pending" in params:
+        if "forward" in self.__dict__:
             hc_flush(params)
 
         return to2(x, out_dtype, self.out_dtype)

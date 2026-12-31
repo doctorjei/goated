@@ -13,7 +13,7 @@ the loader knows about the container. A subset of GGUF on purpose; anything outs
 - EXL3 tensors are the bytes of ExLlamaV3's own trellis, and Goat experts are one slab each: both are read in place,
   through the regular (deferred, threaded) loader, as are F32/F16/BF16 tensors.
 - Token embeddings and a Q6_K output layer keep their blocks; other Q8_0 and Q6_K tensors, and the parts of fused ones,
-  are made on demand ("virtual" tensors).
+  are made on demand ("virtual" tensors). The mixers' Q8_0 projections are there in both forms.
 """
 
 F32, F16, Q8_0, Q6_K, BF16 = 0, 1, 8, 14, 30
@@ -298,6 +298,9 @@ class GGUFCollection(SafetensorsCollection):
         if t == Q6_K and not pick and name == "lm_head" and _packed_head(nc):
             self._add(f"{name}.q6_k", "I16", [nr, row_bytes(t, nc) // 2], offset)
             return
+        if t == Q8_0 and ".input_mix_weight_" in name:
+            # the blocks as well, for the decode kernel of modules/hyperconnections.py; the rows are the first ones
+            self._add(f"{name}.q8_0", "U8", [len(rows), row_bytes(t, nc)], offset)
         shape = [len(rows), len(cols)] if len(ne) > 1 else [len(cols)]
         if name.endswith("conv1d"):
             shape = [len(rows), 1, len(cols)]
