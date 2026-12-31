@@ -17,7 +17,12 @@ from ..util.memory import (
 from ..util.progress import ProgressBar
 from ..util.tensor import g_tensor_cache
 from .config import Config
+from ..ext import exllamav3_ext as ext
 from abc import ABC, abstractmethod
+
+# Decode steps of up to this many rows have the last-level cache filled ahead of them (rocm/weights_ahead.cu)
+_weights_ahead = hasattr(ext, "weights_ahead_begin")
+WEIGHTS_AHEAD_MAX_ROWS = 8
 
 # Free memory the allocator may hold while the autosplit loader brings in the next module
 AUTOSPLIT_MAX_CACHED = 256 << 20
@@ -646,6 +651,11 @@ class Model_LSMixin(ABC):
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
+        out_device = getattr(self, "output_device", None)
+        if _weights_ahead and out_device is not None and (dev := torch.device(out_device)).type == "cuda":
+            # A decode step reads its weights in the same order every time: the extension brings them in ahead of it
+            decode = not prefill and a == 0 and x.shape[0] * x.shape[1] <= WEIGHTS_AHEAD_MAX_ROWS
+            ext.weights_ahead_begin(dev.index or 0, id(self) if decode else 0)
         ctx = _LSDeviceContext()
         try:
             if prefill:
