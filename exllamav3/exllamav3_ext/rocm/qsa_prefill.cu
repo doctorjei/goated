@@ -497,7 +497,8 @@ __global__ __launch_bounds__(THREADS) void attend_kernel(const Attention a)
     const int first = group * QUERIES, pos = a.pos0 + first;
     // The list ends with the blocks from the first token's own one on, in which keys can be ahead of a query
     const int own_block = (pos + 1) / RATIO;
-    const int own_blocks = (pos + min(QUERIES, a.tokens - first) - 1) / RATIO - own_block + 1;
+    const int last = pos + min(QUERIES, a.tokens - first) - 1;
+    const int own_blocks = last / RATIO - own_block + 1;
     const uint32_t* const list = a.lists + (size_t) group * LIST<QUERIES>;
     uint32_t held = 0, own = 0;                 // ALONE: the lane's entry of the list, and that of the token's own block
     if constexpr (ALONE)
@@ -580,7 +581,11 @@ __global__ __launch_bounds__(THREADS) void attend_kernel(const Attention a)
     // A lane reads 16 dimensions of one key: the transposed rows are then written without bank conflicts
     const auto load_v = [&] (const Tile& t)
     {
-        const int64_t at = place(t, sub);
+        // Values past the last token's own count as zeros. No token attends to them, but the matrix instruction lines up its
+        // products by their exponents: even with a weight of zero, what the cache held there before would change the rounding
+        const int index = t.first + sub / RATIO;
+        const bool ahead = index >= tail && (own_block + index - tail) * RATIO + sub % RATIO > last;
+        const int64_t at = ahead ? -1 : place(t, sub);
         const quad* p = (const quad*) (a.v + (at >= 0 ? at : 0) + tid / 16 * 16);
         #pragma unroll
         for (int i = 0; i < 2; ++i) v_regs[i] = at >= 0 ? p[i] : quad{};
