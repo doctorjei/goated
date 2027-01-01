@@ -69,6 +69,7 @@ struct CudaDrv
     decltype(&cuEventDestroy)                               event_destroy;
     decltype(&cuEventRecord)                                event_record;
     decltype(&cuEventSynchronize)                           event_synchronize;
+    decltype(&cuEventQuery)                                 event_query;
     FnEventElapsedTime                                      event_elapsed_time;
 
     FnGraphInstantiateWithFlags                             graph_instantiate_with_flags;
@@ -117,6 +118,8 @@ bool exl3_gpu_mem_get_info(size_t* free_bytes, size_t* total_bytes);
 void exl3_gpu_memset(void* ptr, int value, size_t nbytes);
 void exl3_gpu_memset_async(void* ptr, int value, size_t nbytes, cudaStream_t stream);
 void exl3_gpu_memset_2d_async(void* ptr, size_t pitch, int value, size_t width, size_t height, cudaStream_t stream);
+void exl3_gpu_memcpy_h2d_async(void* dst, const void* src, size_t nbytes, cudaStream_t stream);
+void exl3_gpu_memcpy_d2h_async(void* dst, const void* src, size_t nbytes, cudaStream_t stream);
 void exl3_gpu_memcpy_d2d_async(void* dst, const void* src, size_t nbytes, cudaStream_t stream);
 
 void exl3_gpu_stream_create_nonblocking(cudaStream_t* stream);
@@ -130,4 +133,5 @@ void exl3_gpu_event_create(cudaEvent_t* event, bool disable_timing = false);
 void exl3_gpu_event_destroy(cudaEvent_t event);
 void exl3_gpu_event_record(cudaEvent_t event, cudaStream_t stream);
 void exl3_gpu_event_sync(cudaEvent_t event);
+bool exl3_gpu_event_query(cudaEvent_t event);      // whether it is over
 float exl3_gpu_event_elapsed_ms(cudaEvent_t start, cudaEvent_t end);

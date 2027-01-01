@@ -99,6 +99,7 @@ const CudaDrv& CudaDrv::instance()
         d.event_destroy                     = (decltype(&cuEventDestroy))                               drv_sym(lib, DRV_STR(cuEventDestroy));
         d.event_record                      = (decltype(&cuEventRecord))                                drv_sym(lib, DRV_STR(cuEventRecord));
         d.event_synchronize                 = (decltype(&cuEventSynchronize))                           drv_sym(lib, DRV_STR(cuEventSynchronize));
+        d.event_query                       = (decltype(&cuEventQuery))                                 drv_sym(lib, DRV_STR(cuEventQuery));
         // Always resolve the unversioned cuEventElapsedTime symbol (present in all drivers since CUDA 2.0;
         // cuEventElapsedTime_v2 was only added in CUDA 12.9/13.0 and has the same C signature)
         d.event_elapsed_time                = (FnEventElapsedTime)                                      drv_sym(lib, "cuEventElapsedTime");
@@ -410,6 +411,28 @@ void exl3_gpu_memset_2d_async(void* ptr, size_t pitch, int value, size_t width, 
 #endif
 }
 
+void exl3_gpu_memcpy_h2d_async(void* dst, const void* src, size_t nbytes, cudaStream_t stream)
+{
+    if (nbytes == 0) return;
+#if defined(USE_ROCM)
+    cudaError_t cr = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream);
+    TORCH_CHECK(cr == cudaSuccess, "cudaMemcpyAsync(H2D) failed: ", cudaGetErrorString(cr));
+#else
+    cuda_check_drv(CudaDrv::instance().memcpy_htod_async(reinterpret_cast<CUdeviceptr>(dst), src, nbytes, (CUstream) stream));
+#endif
+}
+
+void exl3_gpu_memcpy_d2h_async(void* dst, const void* src, size_t nbytes, cudaStream_t stream)
+{
+    if (nbytes == 0) return;
+#if defined(USE_ROCM)
+    cudaError_t cr = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToHost, stream);
+    TORCH_CHECK(cr == cudaSuccess, "cudaMemcpyAsync(D2H) failed: ", cudaGetErrorString(cr));
+#else
+    cuda_check_drv(CudaDrv::instance().memcpy_dtoh_async(dst, reinterpret_cast<CUdeviceptr>(src), nbytes, (CUstream) stream));
+#endif
+}
+
 void exl3_gpu_memcpy_d2d_async(void* dst, const void* src, size_t nbytes, cudaStream_t stream)
 {
     if (nbytes == 0) return;
@@ -530,6 +553,19 @@ void exl3_gpu_event_sync(cudaEvent_t event)
     TORCH_CHECK(cr == cudaSuccess, "cudaEventSynchronize failed: ", cudaGetErrorString(cr));
 #else
     cuda_check_drv(CudaDrv::instance().event_synchronize((CUevent) event));
+#endif
+}
+
+bool exl3_gpu_event_query(cudaEvent_t event)
+{
+#if defined(USE_ROCM)
+    cudaError_t cr = cudaEventQuery(event);
+    TORCH_CHECK(cr == cudaSuccess || cr == cudaErrorNotReady, "cudaEventQuery failed: ", cudaGetErrorString(cr));
+    return cr == cudaSuccess;
+#else
+    CUresult r = CudaDrv::instance().event_query((CUevent) event);
+    if (r != CUDA_ERROR_NOT_READY) cuda_check_drv(r);
+    return r == CUDA_SUCCESS;
 #endif
 }
 
