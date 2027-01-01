@@ -35,7 +35,7 @@ class DraftAhead:
     """A draft on its way: launched after the token anchor at position, from the rings as they were expected to end up.
     rows: context rows handed over with it, from position first on"""
 
-    def __init__(self, rnd: DFlash2Round, state, first: int, rows: int, position: int, anchor: int, ticket: int | None):
+    def __init__(self, rnd: DFlash2Round, state, first: int, rows: int, position: int, anchor: int, ticket: int | None, sampled: bool = False):
         self.round = rnd
         self.state = state
         self.first = first
@@ -43,6 +43,7 @@ class DraftAhead:
         self.position = position
         self.anchor = anchor
         self.ticket = ticket
+        self.sampled = sampled
 
     def settle(self, accepted: int):
         """The pass is accepted up to this many of the rows handed over"""
@@ -52,10 +53,11 @@ class DraftAhead:
     def holds(self, state, position: int, anchor: int) -> bool:
         return self.ticket is not None and state is self.state and state.position == position == self.position and anchor == self.anchor
 
-    def collect(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """(1, block) ids [anchor, drafts...] and their scores, on the CPU"""
+    def collect(self) -> tuple[torch.Tensor, torch.Tensor, tuple | None]:
+        """(1, block) ids [anchor, drafts...] and their scores, on the CPU; of sampled drafts also the candidates and probabilities"""
         ticket, self.ticket = self.ticket, None
-        return self.round.bc.collect(ticket)
+        ids, conf, cands, probs = self.round.bc.collect(ticket)
+        return ids, conf, (cands, probs) if self.sampled else None
 
 
 class Unsupported(Exception):
@@ -186,16 +188,19 @@ class DFlash2Round:
         return all(a and d.get(k) is a and a.slot_widths.get(slot, ...) == form for d, k, a in self.attention)
 
 
-    def launch(self, state, position: int, recent: list[int]) -> DraftAhead | None:
-        """Draft after the last of the recent tokens, at position. None when the ring has to move first"""
+    def launch(self, state, position: int, recent: list[int], draft_sample: dict | None = None) -> DraftAhead | None:
+        """Draft after the last of the recent tokens, at position; greedily without draft_sample. None when the ring has to move first"""
         cache_pos = position - state.window_beg
         if cache_pos + self.rows > self.ring_rows:
             return None
-        ticket = self.bc.launch(recent[-1], cache_pos, position, self.block_tables[(state.slot,)], self.small_head(recent), DRAFT_SCREEN_SIGMAS)
-        return DraftAhead(self, state, position, 0, position, recent[-1], ticket)
+        sampling = {}
+        if draft_sample is not None:
+            sampling = dict(inv_temp = draft_sample["inv_temp"].item(), minp_log = draft_sample["minp_log"].item(), seed = draft_sample["seed"])
+        ticket = self.bc.launch(recent[-1], cache_pos, position, self.block_tables[(state.slot,)], self.small_head(recent), DRAFT_SCREEN_SIGMAS, **sampling)
+        return DraftAhead(self, state, position, 0, position, recent[-1], ticket, bool(sampling))
 
 
-    def advance(self, state, position: int, states: list, tokens: list[int], recent: list[int]) -> DraftAhead | None:
+    def advance(self, state, position: int, states: list, tokens: list[int], recent: list[int], draft_sample: dict | None = None) -> DraftAhead | None:
         """
         Context rows of a verification pass that began at position and whose first len(tokens) positions gave tokens, the
         accepted drafts and the token after them; and the draft after those. None when the rows do not fit as they are
@@ -204,7 +209,7 @@ class DFlash2Round:
         if n > self.rows or len(states) != self.taps or not 0 <= cache_pos <= self.ring_rows - n or position > state.position:
             return None
         self.bc.take_rows(states, n, state.slot * self.ring_rows + cache_pos, position)
-        ahead = self.launch(state, position + n, (recent + tokens)[-self.HEAD_WINDOW:])
+        ahead = self.launch(state, position + n, (recent + tokens)[-self.HEAD_WINDOW:], draft_sample)
         if ahead is None:
             return DraftAhead(self, state, position, n, position + n, tokens[-1], None)
         ahead.first, ahead.rows = position, n

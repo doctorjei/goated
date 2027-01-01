@@ -1625,7 +1625,8 @@ class Generator:
                 if tokens[n - 1] != t: break
                 n += 1
         self._draft_ahead = rnd.advance(
-            jobs[0].recurrent_state.draft, position, states, tokens[:n], self._recent_ids(jobs[0].sequences[0], rnd.HEAD_WINDOW)
+            jobs[0].recurrent_state.draft, position, states, tokens[:n], self._recent_ids(jobs[0].sequences[0], rnd.HEAD_WINDOW),
+            self._build_draft_sample(),
         )
         return self._draft_ahead
 
@@ -1645,11 +1646,12 @@ class Generator:
                 cuda_sync_active()
                 jobs[0].time_first_token = time.time()
             recent = self._recent_ids(seq, rnd.HEAD_WINDOW)
-            if ahead is None or not ahead.holds(state, seq.kv_position, recent[-1]):
-                ahead = rnd.launch(state, seq.kv_position, recent)
+            draft_sample = self._build_draft_sample()
+            if ahead is None or not ahead.holds(state, seq.kv_position, recent[-1]) or (ahead.sampled and draft_sample is None):
+                ahead = rnd.launch(state, seq.kv_position, recent, draft_sample)
             if ahead is not None:
-                ids, conf = ahead.collect()
-                return self._cut_draft(ids[:, 1:], conf, window)
+                ids, conf, probs = ahead.collect()
+                return self._cut_draft(ids[:, 1:], conf, window, probs)
 
         # Get shape of active batch
         batch_size = 0
@@ -2572,7 +2574,10 @@ class Generator:
                     staged_jobs[id(job)] = (staged, rng_state, None)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
-            ahead = self._draft_next(batch_jobs, seq_kvp[0], p_export_states, draft_tokens, staged_jobs.get(id(batch_jobs[0]), ([],))[0])
+            samples, _, rej_dst = staged_jobs.get(id(batch_jobs[0]), ([], None, None))
+            if rej_dst is not None:
+                samples = [(t,) for t in (*draft_tokens[0, :rej_dst[0, 0].item()], rej_dst[0, 1])]
+            ahead = self._draft_next(batch_jobs, seq_kvp[0], p_export_states, draft_tokens, samples)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]

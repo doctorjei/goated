@@ -113,7 +113,6 @@ BC_DFlash2Round::BC_DFlash2Round
     gate = at::empty({D, gate_proj.size(1)}, on(at::kHalf));
     logits = at::empty({D, (head.size(0) + 7) / 8 * 8}, on(head_float ? at::kFloat : at::kHalf));
     unary = at::empty({1, D, top_k}, on(at::kFloat));
-    cands = at::empty({1, D, top_k}, on(at::kLong));
     counters = at::zeros({D}, on(at::kInt));
     // The sequence length for each place in the ring, 16 bytes apart as the attention kernels expect their pointers
     seqlens = at::arange(ring_rows + 1, on(at::kInt)).view({-1, 1}).repeat({1, 4});
@@ -136,6 +135,9 @@ BC_DFlash2Round::BC_DFlash2Round
         pinned({1}, at::kLong, t.anchor, t.anchor_d);
         pinned({1, R}, at::kLong, t.ids, t.ids_d);
         pinned({1, R}, at::kFloat, t.conf, t.conf_d);
+        pinned({2}, at::kFloat, t.sampling, t.sampling_d);
+        t.cands = at::empty({1, D, top_k}, on(at::kLong));
+        t.probs = at::empty({1, D, top_k}, on(at::kFloat));
         for (int r = 1; r < rows; ++r)
             std::memcpy((char*) t.rows.data_ptr() + r * row_bytes, (const char*) table.data_ptr() + mask_token * row_bytes, row_bytes);
     }
@@ -182,7 +184,8 @@ void BC_DFlash2Round::take_rows(const std::vector<at::Tensor>& states, int n, in
     dflash2_ring_write(out, k_rings, v_rings, k_norms, attns[0]->inv_freq.value(), ring_row, position, attns[0]->attn_factor, attns[0]->norm_eps);
 }
 
-int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position, const at::Tensor& block_table, bool small_head, double sigmas)
+int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position, const at::Tensor& block_table, bool small_head, double sigmas,
+                            float inv_temp, float minp_log, uint32_t seed)
 {
     py::gil_scoped_release release;
     c10::cuda::CUDAGuard device_guard(x.device());
@@ -196,6 +199,8 @@ int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position,
     const size_t row_bytes = table.size(1) * sizeof(int16_t);
     std::memcpy(t.rows.data_ptr(), (const char*) table.data_ptr() + anchor * row_bytes, row_bytes);
     *(int64_t*) t.anchor.data_ptr() = anchor;
+    ((float*) t.sampling.data_ptr())[0] = inv_temp;
+    ((float*) t.sampling.data_ptr())[1] = minp_log;
     for (int r = 0; r < rows; ++r)
     {
         ((volatile int64_t*) t.ids.data_ptr())[r] = NO_TOKEN;
@@ -236,7 +241,7 @@ int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position,
     at::matmul_out(gate, drafts, gate_proj);
     if (sigmas > 0.0 && head_sketch)
         head_screen(head, *head_sketch, *head_scratch, drafts, small_head ? head_prefix : vocab, small_head ? head_tail : 0, small_head ? vocab : 0,
-                    sigmas, scale, unary.select(0, 0), cands.select(0, 0), 0);
+                    sigmas, scale, unary.select(0, 0), t.cands.select(0, 0), 0);
     else
     {
         int64_t width = vocab, tail = vocab, tail_id = vocab;
@@ -250,9 +255,10 @@ int BC_DFlash2Round::launch(int64_t anchor, int64_t cache_pos, int64_t position,
         }
         else
             gguf_q6k_gemm(head.narrow(0, 0, vocab), drafts, logits.narrow(1, 0, vocab));
-        dflash2_topk_tail(logits.unsqueeze(0), width, scale, 0.0f, unary, cands, tail, tail_id, counters);
+        dflash2_topk_tail(logits.unsqueeze(0), width, scale, 0.0f, unary, t.cands, tail, tail_id, counters);
     }
-    dflash2_selector_walk(unary, cands, gate.unsqueeze(0), pred_codebook, succ_codebook, t.anchor_d, t.ids_d, t.conf_d);
+    dflash2_selector_walk(unary, t.cands, gate.unsqueeze(0), pred_codebook, succ_codebook, t.anchor_d, t.ids_d, t.conf_d,
+                          t.sampling_d.narrow(0, 0, 1), t.sampling_d.narrow(0, 1, 1), t.probs, seed);
     return id;
 }
 
@@ -269,7 +275,7 @@ void BC_DFlash2Round::wait(Ticket& t)
     t.pending = false;
 }
 
-std::tuple<at::Tensor, at::Tensor> BC_DFlash2Round::collect(int ticket)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> BC_DFlash2Round::collect(int ticket)
 {
     TORCH_CHECK(ticket >= 0 && ticket < TICKETS && tickets[ticket].pending, "BC_DFlash2Round: no such round");
     Ticket& t = tickets[ticket];
@@ -278,5 +284,5 @@ std::tuple<at::Tensor, at::Tensor> BC_DFlash2Round::collect(int ticket)
         c10::cuda::CUDAGuard device_guard(x.device());
         wait(t);
     }
-    return {t.ids.clone(), t.conf.clone()};
+    return {t.ids.clone(), t.conf.clone(), t.cands, t.probs};
 }

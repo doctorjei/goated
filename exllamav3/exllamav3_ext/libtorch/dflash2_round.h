@@ -30,7 +30,9 @@ struct BC_DFlash2Round
     struct Ticket
     {
         at::Tensor rows, anchor, ids, conf;         // pinned: (rows, row bytes / 2), (1), (1, rows), (1, rows)
-        at::Tensor rows_d, anchor_d, ids_d, conf_d; // the same memory for the device
+        at::Tensor sampling;                        // pinned: (2), inverse temperature (0: greedy) and logarithm of min-p
+        at::Tensor rows_d, anchor_d, ids_d, conf_d, sampling_d; // the same memory for the device
+        at::Tensor cands, probs;                    // on the device: (1, rows - 1, top_k) ids and what each was drawn with
         bool pending = false;
     };
 
@@ -57,7 +59,7 @@ struct BC_DFlash2Round
     bool kv_mcg, kv_mul1;
 
     int rows, hidden, taps, groups, layers, num_taps, top_k;
-    at::Tensor x, y, z, o, dyn, h, gate, logits, unary, cands, counters, seqlens;
+    at::Tensor x, y, z, o, dyn, h, gate, logits, unary, counters, seqlens;
     at::Tensor taps_in, ctx, ctx_n, kv, xh;
     std::vector<at::Tensor> k_rings, v_rings, k_norms;
     Ticket tickets[TICKETS];
@@ -109,11 +111,14 @@ struct BC_DFlash2Round
 
     // Drafts after the token anchor, which is at absolute position and at cache_pos of the ring the block table names.
     // sigmas: the candidates come from a screen with this bound (head_screen), 0: from all logits
+    // inv_temp > 0: drafts are drawn from the candidates at this temperature, among those within minp_log of the best
     // Returns the ticket to collect the round with
-    int launch(int64_t anchor, int64_t cache_pos, int64_t position, const at::Tensor& block_table, bool small_head, double sigmas);
+    int launch(int64_t anchor, int64_t cache_pos, int64_t position, const at::Tensor& block_table, bool small_head, double sigmas,
+               float inv_temp, float minp_log, uint32_t seed);
 
-    // Waits for a round: (1, rows) ids [anchor, drafts...] and (1, rows) scores [0, score of each draft...]
-    std::tuple<at::Tensor, at::Tensor> collect(int ticket);
+    // Waits for a round: (1, rows) ids [anchor, drafts...] and (1, rows) scores [0, score of each draft...]; the
+    // candidates and their probabilities stay on the device, until TICKETS more rounds are launched
+    std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> collect(int ticket);
 
 private:
     void wait(Ticket& t);
