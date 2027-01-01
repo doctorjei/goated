@@ -176,9 +176,12 @@ def auto_reconstruct_threshold(device, in_features: int, out_features: int, int8
     return 128 if int8_prefill else (128 if l2_fit else 256)
 
 
-def int8_prefill_min_rows(device) -> int:
-    """Fewest rows for INT8 prefill. Strix Halo multiplies fp16 as fast as INT8, so INT8 only pays off in long passes"""
-    return 513 if gfx_arch(device) == "gfx1151" else 1
+def int8_prefill_min_rows(device, in_features: int, out_features: int) -> int:
+    """Fewest rows for INT8 prefill. Strix Halo multiplies fp16 as fast as INT8, so INT8 only pays off in long passes,
+    and for fp16 weights that outgrow the 32 MB system cache"""
+    if gfx_arch(device) != "gfx1151":
+        return 1
+    return 513 if in_features * out_features * 2 >= 32 << 20 else 1 << 30
 
 
 def _sm75_switch(name: str, device) -> bool:
