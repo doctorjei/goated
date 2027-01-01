@@ -110,6 +110,10 @@ enum GraphedParams
     GP_row_proj_x
 };
 
+// Whether passes may take kernels that recorded ones don't. Not with graphs on: the eager pass before a recording must run
+// the same kernels, as they cannot be loaded during one. EXL3_EAGER_KERNELS=0 has eager passes do as recorded ones
+bool eager_kernels();
+
 class Graph
 {
 public:

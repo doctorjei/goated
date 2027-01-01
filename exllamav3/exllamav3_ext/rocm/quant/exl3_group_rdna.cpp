@@ -2,6 +2,7 @@
 
 #include "exl3_group_plan.h"
 #include "../rdna3.h"
+#include "../../graph.cuh"
 #include "../../rtc_kernel.h"
 #include <mutex>
 #include <string>
@@ -31,7 +32,7 @@ Scratch scratch(int device, cudaStream_t stream)
 bool exl3_group_fits(int device, int rows, int cols, const Exl3GroupMatrix* m, int count, int K, int cb)
 {
     using namespace exl3_group;
-    if (!rdna3_supported(device)) return false;
+    if (!eager_kernels() || !rdna3_supported(device)) return false;
     if (rows < 1 || rows > MAX_ROWS || cb != 2 || (K != 4 && K != 5) || count < 1 || count > EXL3_GROUP_MAX_MATRICES || cols <= 0 || cols % SEG) return false;
     for (int i = 0; i < count; ++i)
         if (!m[i].trellis || !m[i].suh || !m[i].svh || m[i].size_n <= 0 || m[i].size_n % SEG || m[i].size_n > 32768) return false;

@@ -871,7 +871,7 @@ void BC_Attention::run_gr
     const int hs = hidden_size_padded;
     TORCH_CHECK(!split_in || (hs == hidden_size && !g_weight && !qsa_dsa && !qsa_qk_proj_fp16 && k_proj && v_proj),
                 "BC_Attention: separate inputs need unpadded, unstaged inputs and separate k/v projections");
-    if (hs != hidden_size || (graph && (g_weight || qsa_dsa || qsa_qk_proj_fp16)))
+    if (hs != hidden_size || (!eager_kernels() && (g_weight || qsa_dsa || qsa_qk_proj_fp16)))
     {
         at::Tensor xp2 = s.xp.narrow(0, 0, R);
         copy2d_gr(x2, xp2, graph);
@@ -1234,7 +1234,7 @@ void BC_Attention::run_gr
         {
             #if defined(USE_ROCM)
                 // hipBLAS needs several times as long for a few rows
-                const bool few_rows = !graph && R <= 8;
+                const bool few_rows = eager_kernels() && R <= 8;
             #else
                 const bool few_rows = false;
             #endif
@@ -1457,7 +1457,7 @@ void BC_Attention::run_gr
         bool attended = false;
 #if defined(USE_ROCM)
         // A few tokens of one sequence: straight from the chosen blocks to the gated output in one launch
-        if (qsa_rows_scale > 0.0f && !graph && !multirow && R <= QSA_ATTEND_MAX_ROWS && gate_mode != 1)
+        if (qsa_rows_scale > 0.0f && eager_kernels() && !multirow && R <= QSA_ATTEND_MAX_ROWS && gate_mode != 1)
         {
             const c10::optional<at::Tensor> gate = gate_mode >= 2 ? c10::optional<at::Tensor>(s.g2) : c10::nullopt;
             qsa_attend_rows(s.q.view({R, num_q_heads, head_dim}), cache_k, cache_v, s.qsa_pool_idx, block_table.select(0, 0),

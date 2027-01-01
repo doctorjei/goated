@@ -26,6 +26,15 @@ static bool graphs_disabled()
     return v;
 }
 
+bool eager_kernels()
+{
+    static const bool v = [] {
+        const char* e = getenv("EXL3_EAGER_KERNELS");
+        return graphs_disabled() && !(e && *e == '0');
+    }();
+    return v;
+}
+
 uint64_t Graph::structure_epoch = 0;
 
 Graph::Graph()

@@ -9,7 +9,8 @@ the comparison of a scenario's decode run with graphs captured against the same 
     graphed, eager = run_with_and_without_graphs(scenario, model_dir, device = device)
     assert_matches_eager(graphed, eager)
 
-EXL3_GRAPHS=0 runs every graphed site's C++ launch sequence eagerly (the same kernels in the same order), so a
+EXL3_GRAPHS=0 with EXL3_EAGER_KERNELS=0 runs every graphed site's C++ launch sequence eagerly (the same kernels
+in the same order), so a
 correctly replayed graph reproduces the eager run's logits bit for bit, while a graph replayed against the wrong
 state (stale strides, unpatched inputs) is off by orders of magnitude. The eager run is a sharper reference than the
 no-cache forward: decode and prefill differ by the decode path's own precision (int8-activation GEMVs, decode
@@ -92,7 +93,7 @@ def run_with_and_without_graphs(fn, *args, device, timeout: float = 900.0):
     generations as [(label, tokens, step logits)], logits on the CPU"""
     from testlib.isolated import device_env, run_isolated
     graphed = run_isolated(fn, *args, env = {**device_env(device), "EXL3_GRAPHS": "1"}, timeout = timeout)
-    eager = run_isolated(fn, *args, env = {**device_env(device), "EXL3_GRAPHS": "0"}, timeout = timeout)
+    eager = run_isolated(fn, *args, env = {**device_env(device), "EXL3_GRAPHS": "0", "EXL3_EAGER_KERNELS": "0"}, timeout = timeout)
     return graphed, eager
 
 
