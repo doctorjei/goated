@@ -6,6 +6,7 @@ from ..util.backend import INT8_GEMV_MODE
 from dataclasses import dataclass
 from ..util.rope import RopeSettings, RopeStyle
 from ..loader import SafetensorsCollection
+from ..loader.gguf import GGUFCollection
 from ..util.file import read_dict, no_value, no_default
 import uuid
 
@@ -166,8 +167,12 @@ class Config(ABC):
             # using the nested config as the source of language-model dimensions.
             self.config_dict = {**self.config_dict[config_key], **self.config_dict}
 
-        # Collect all .safetensors files in directory
-        self.stc = SafetensorsCollection(directory, kwargs.get("load_method"), self.get_tensor_name_fixes())
+        # Collect all .safetensors files in directory, or the .gguf file that takes their place
+        stc_args = (kwargs.get("load_method"), self.get_tensor_name_fixes())
+        if gguf := GGUFCollection.find(directory):
+            self.stc = GGUFCollection(directory, gguf, *stc_args)
+        else:
+            self.stc = SafetensorsCollection(directory, *stc_args)
 
         # Standard params, vocab
         self.bos_token_id = self.read_cfg(int, ["bos_token_id", "text_config->bos_token_id"], None)
