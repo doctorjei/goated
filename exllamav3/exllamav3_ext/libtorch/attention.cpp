@@ -18,6 +18,9 @@
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
 #include "../routing.cuh"
+#if defined(USE_ROCM)
+    #include "../rocm/weights_ahead.cuh"
+#endif
 
 // Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
 // residual site hands over its three normed mixes)
@@ -1210,6 +1213,10 @@ void BC_Attention::run_gr
             if (few_rows)
             {
                 if (!qsa_qk_t.defined()) qsa_qk_t = qsa_qk_proj_fp16->weight.t().contiguous();
+                #if defined(USE_ROCM)
+                    const WeightsRange read = {qsa_qk_t.data_ptr(), qsa_qk_t.nbytes()};
+                    weights_ahead_read(x2.get_device(), &read, 1);
+                #endif
                 routing_gemv(x2, qsa_qk_proj_fp16->weight, qsa_qk_t, c10::nullopt, c10::nullopt, s.qsa_qk, stream);
             }
             else

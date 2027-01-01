@@ -11,6 +11,7 @@ from .model_ls import Model_LSMixin
 from .moe_cpu_affinity import sync_host_torch_threads
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
+from ..ext import exllamav3_ext as ext
 
 class Model(Model_TPMixin, Model_LSMixin):
 
@@ -554,6 +555,8 @@ class Model(Model_TPMixin, Model_LSMixin):
     def unload(self):
         if self.pipeline is not None:
             self.pipeline.flush()
+        if hasattr(ext, "weights_ahead_drop"):
+            ext.weights_ahead_drop(id(self))
         for module in self.modules:
             module.unload()
         self._shutdown_idle_moe_cpu_host()
