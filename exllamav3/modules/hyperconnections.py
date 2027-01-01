@@ -23,6 +23,16 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 
+# Decode-sized GatedResidual mixes of GGUF files run from the Q8_0 blocks of the file, in one launch
+# (ext.gr_mix_q8, RDNA3); 0 forces the fp16 kernels
+_gr_mix_q8_enable = os.environ.get("EXL3_GR_MIX_Q8", "1") != "0"
+
+# Prompt passes of such files as well, with the streams in tiles of fp16 between the sites (ext.gr_prefill, RDNA3); 0 forces
+# the Triton path. With both on, the fp16 tables of the projections are released after load
+_gr_prefill_enable = os.environ.get("EXL3_GR_PREFILL", "1") != "0"
+_GR_TILE_TOKENS = 64            # the tiles hold a multiple of this many tokens
+_GR_TILE_SLAB = 768             # tokens at a time: their streams stay in the last-level cache in between the two launches
+
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
@@ -55,10 +65,23 @@ def _warn_hc_pending_mismatch(pend, streams: torch.Tensor):
         )
 
 
+def _same_streams(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.data_ptr() == b.data_ptr() and a.device == b.device and a.shape == b.shape
+
+
 def hc_flush(params: dict):
     """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
-    anything other than the next site's mix reads its streams"""
+    anything other than the next site's mix reads its streams. Streams that prompt passes of
+    GatedResidual keep in tiles (params["hc_tiles"]) return to their tensor with it"""
     p = params.pop("hc_pending", None)
+    t = params.pop("hc_tiles", None)
+    if t is not None:
+        x, tiles, _ = t
+        y = post = None
+        if p is not None and p[3] is None and _same_streams(p[0], x):
+            _, y, post, _ = p
+            p = None
+        ext.gr_untile(tiles, x.view(-1, *x.shape[2:]), y, post)
     if p is not None:
         x, y, post, comb = p
         b, s, H, D = x.shape
@@ -505,6 +528,10 @@ class GatedResidual(Module):
     shared with mHC. _mix_ref() keeps the fp32 torch reference the parity tests compare
     against.
 
+    With the Q8_0 blocks of a GGUF file (loader/gguf.py), decode mixes run in one launch on RDNA3
+    instead (ext.gr_mix_q8), the preceding site's residual update included, and prompt passes from
+    streams in tiles (ext.gr_prefill, _mix_tiles).
+
     One resident table set serves both kernel paths: the fp16 projection (proj_h, unfolded) and
     the repacked up table. The tiled path derives its int8 hi/lo tables from them per call (a
     deterministic per-row split, so the tables are the same bytes every call), and the decode
@@ -547,6 +574,8 @@ class GatedResidual(Module):
         self.proj_h = None          # cat(down, inject) half, zero-padded to a multiple of 64
                                     # rows for the tiled path (other paths use [:proj_m])
         self.proj_m = 0             # rows of proj_h in use: rank (+ hc_mult in the site form)
+        self.q8 = None              # operands of ext.gr_mix_q8: down, up (Q8_0 blocks), norm_w, inject
+        self.q8_prefill = None      # operands of ext.gr_prefill: down, up, norm_w, inject by columns, gains
         self.rank = 0
         self.tiled = False          # prefill mixes take the tiled deterministic kernel
         self.next_site = None       # GatedResidual whose mix follows this site's apply_ (link_sites)
@@ -593,6 +622,25 @@ class GatedResidual(Module):
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
+        q8 = [f"{self.key}.input_mix_weight_{k}.q8_0" for k in ("down", "up")]
+        dev = self.norm_w.device
+        if (
+            ext.HAS_GR_MIX_Q8 and dev.type == "cuda" and self.hc_mult == 4
+            and all(stc.has_tensor(k) for k in q8)
+            and ext.gr_mix_q8_supported(dev.index, self.hidden_size, self.rank)
+        ):
+            self.q8 = [stc.get_tensor(k, device) for k in q8]
+            inject = self.inject_h.float() if self.use_combine else None
+            if ext.gr_prefill_supported(dev.index, self.hidden_size, self.rank):
+                H, D = self.hc_mult, self.hidden_size
+                columns = None if inject is None else inject.view(H, H, D // 4, 4).permute(1, 2, 0, 3).contiguous()
+                # The powers of two that bring the largest weights just below 1024
+                gains = [2.0 ** math.floor(math.log2(1023 / w.abs().max().item())) for w in (down, up)]
+                self.q8_prefill = (*self.q8, self.norm_w, columns, *gains)
+            self.q8 += [self.norm_w, inject]
+            if self.q8_prefill is not None and _gr_mix_q8_enable and _gr_prefill_enable and not keep_source_weights:
+                # Every mix runs from the blocks
+                self.proj_h = self.down_h = self.inject_h = self.upx_h = self.up_h = None
 
     def _prepare(self, down, up, inject, keep_source_weights: bool = False):
         # Derived buffers are deduplicated: down/inject live as views of proj_h, up is kept in
@@ -638,7 +686,7 @@ class GatedResidual(Module):
     def unload(self):
         super().unload()
         self.norm_w_raw = self.norm_w = self.w_h = None
-        self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
+        self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = self.q8 = self.q8_prefill = None
         self._ws_cache = self._xw_cache = None
 
     @override
@@ -746,6 +794,14 @@ class GatedResidual(Module):
         callers that hold the result across another mix on the device pass False."""
         H, Dh = self.hc_mult, self.hidden_size
         R = streams.shape[0] * streams.shape[1]
+        if (
+            R > self.FUSED_MAX_R and self.q8_prefill is not None and _gr_prefill_enable
+            and streams.dtype == torch.float and streams.is_contiguous()
+            and (params is None or "backend" not in params)
+        ):
+            return self._mix_tiles(streams, params)
+        if params is not None and "hc_tiles" in params:
+            hc_flush(params)
         s3 = streams.reshape(R, H, Dh)
         if s3.dtype != torch.float:
             s3 = s3.float()          # MTP sample_from_state passes the half draft stack
@@ -834,8 +890,11 @@ class GatedResidual(Module):
                 dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
                 post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
                 mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
-            ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
-                       y_prev, post_prev)
+            if self.q8 is not None and _gr_mix_q8_enable:
+                ext.gr_mix_q8(s3, *self.q8, self.rms_eps, post, mixed, y_prev, post_prev)
+            else:
+                ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
+                           y_prev, post_prev)
         else:
             sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:
@@ -899,6 +958,38 @@ class GatedResidual(Module):
                                         * normed.float().view(Rn, H, Dh)).mean(dim = -2).half())
         return post, mixed
 
+    def _mix_tiles(self, streams: torch.Tensor, params: dict | None):
+        """_mix of a prompt pass from the Q8_0 blocks. The first site puts the streams into tiles, which
+        the sites that follow read and update in place, each with the update the site before left to it.
+        They stay in params["hc_tiles"], and the tensor of the streams is out of date until hc_flush"""
+        H, D = self.hc_mult, self.hidden_size
+        R = streams.shape[0] * streams.shape[1]
+        dev = streams.device
+        if params is None:
+            params = {}
+        pend = params.get("hc_pending")
+        tiles = params.get("hc_tiles")
+        if any(e is not None and not _same_streams(e[0], streams) for e in (pend, tiles)) or (pend is not None and pend[3] is not None):
+            if pend is not None:
+                _warn_hc_pending_mismatch(pend, streams)
+            hc_flush(params)
+            pend = tiles = None
+        if tiles is None:
+            n = -(-R // _GR_TILE_TOKENS) * _GR_TILE_TOKENS * H
+            tiles = (
+                streams,
+                torch.empty(n * D, dtype = torch.half, device = dev),
+                torch.empty(n, dtype = torch.float, device = dev),
+            )
+            ext.gr_tile(streams.view(R, H, D), *tiles[1:], self.rms_eps)
+            params["hc_tiles"] = tiles
+        y_prev, post_prev = pend[1:3] if pend is not None else (None, None)
+        post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
+        mixed = torch.empty((R, D), dtype = torch.half, device = dev)
+        ext.gr_prefill(*tiles[1:], *self.q8_prefill, self.rms_eps, post, mixed, y_prev, post_prev, _GR_TILE_SLAB)
+        params.pop("hc_pending", None)
+        return post, mixed
+
     def mix(self, streams: torch.Tensor, params: dict):
         """(b, s, H, D) fp32 -> (inject gates (b, s, H) fp32, None, collapsed (b, s, D) half)."""
         b, s = streams.shape[:2]
@@ -929,8 +1020,7 @@ class GatedResidual(Module):
         Conversion must NOT run the in-place path: the capture and advance passes forward the
         SAME stored input states twice (mHC apply_ has the same guard)."""
         if "quant_preserve" in params or "capture" in params:
-            if "hc_pending" in params:
-                hc_flush(params)
+            hc_flush(params)
             return x + post.unsqueeze(-1) * y.float().unsqueeze(-2)
         if "hc_pending" in params:
             hc_flush(params)
@@ -948,7 +1038,7 @@ class GatedResidual(Module):
         can_defer_prefill = (
             R > self.FUSED_MAX_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
-            and nxt.tiled
+            and (nxt.tiled or (nxt.q8_prefill is not None and _gr_prefill_enable))
         )
         can_defer_decode = (
             _gr_mix_fast_enable
@@ -957,12 +1047,11 @@ class GatedResidual(Module):
             and nxt.rank > 0 and nxt.rank % 2 == 0
             and "backend" not in params
         )
-        if (
-            (can_defer_prefill or can_defer_decode)
-            and not params.get("export_state_layers")
-            and x.is_contiguous() and x.dtype == torch.float
-        ):
+        defer = (can_defer_prefill or can_defer_decode) and x.is_contiguous() and x.dtype == torch.float
+        if defer or "hc_tiles" in params:
             params["hc_pending"] = (x, y2.contiguous(), post.reshape(R, self.hc_mult).contiguous(), None)
+            if not defer:
+                hc_flush(params)        # the streams leave their tiles with the update
             return x
         # Decode-class rows: also emit the successor's weighted stream copy for its fused mix
         # (the prefill path applies the weight itself). Same static bucket for every site on
@@ -990,7 +1079,7 @@ class GatedResidual(Module):
 
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
-        if "hc_pending" in params and x.device != self.device:
+        if x.device != self.device:
             hc_flush(params)
         return super().prepare_for_device(x, params)
 
@@ -1009,6 +1098,7 @@ class GatedResidual(Module):
         b, s = x.shape[:2]
         # Conversion passes hold this output while other modules run; give them fresh tensors
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params, params = params)
+        params.pop("hc_tiles", None)        # nothing reads the streams any more
         mixed = mixed.view(b, s, self.hidden_size)
         if params.get("_gr_export_next") is self:
             params.pop("_gr_export_next", None)

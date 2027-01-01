@@ -55,6 +55,17 @@ RTC_INLINE float wave_sum(float v)
     return v;
 }
 
+// Lane 0 alone receives it
+RTC_INLINE float wave_sum_lane0(float v)
+{
+    v += rtc_permlanex16(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(8)>(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(4)>(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(2)>(v);
+    v += rtc_dpp<RTC_DPP_ROW_SHL(1)>(v);
+    return v;
+}
+
 // Over the lanes that differ in the bits O .. END / 2 of their number
 template <int O, int END>
 RTC_INLINE float xor_sum(float v)

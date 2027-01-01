@@ -882,7 +882,7 @@ class PLELayer(Module):
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
         # A deferred mHC apply lands before its streams move to another device (as TransformerBlock)
-        if "hc_pending" in params and x.device != self.device:
+        if x.device != self.device:
             hc_flush(params)
         return super().prepare_for_device(x, params)
 

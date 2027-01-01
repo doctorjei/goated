@@ -1,0 +1,431 @@
+// Copyright (c) 2026 Jei Blanchard and, for what comes from Gufo as described below, the gufo contributors. MIT License
+
+// hipRTC kernel gr_mix_q8_rtc (K_ROWS, K_HIDDEN, K_RANK)
+//
+// Decode mix of GatedResidual (modules/hyperconnections.py) in one launch, on the integer dot products of RDNA3, from the
+// Q8_0 blocks of GGUF files. Ported from Gufo (license below), src/families/qwen/qwen4exp_kernels/hc_mix_fused.hip.hpp:
+// HcMixQ8FusedKernel and what it uses.
+//
+// The phases of the mix (deferred residual update and norm, down projection, SiLU and up projection with the gates) are
+// lists of items that the running blocks take from a counter; a phase starts once the items of the one before it are counted
+// done. Only a running block ever holds an item, so the launch neither needs all its blocks to be resident nor can it
+// deadlock, and the last block to leave zeroes the counters for the next launch. Weights are loaded as soon as an item is
+// taken, before the results of the phase before are there.
+//
+// Unlike Gufo's, the kernel takes half or float sublayer outputs, writes the collapsed state in half and the residual
+// update's gates (2 * sigmoid) instead of partial sums, and has no expert or steering phases.
+
+// MIT License
+//
+// Copyright (c) 2026 gufo contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+#include "rtc_rdna3.cuh"
+#include "rtc_phases_rdna.cuh"
+#include "rocm/weights_ahead_args.cuh"
+#include "rocm/gr_mix_q8_args.cuh"
+
+using namespace gr_mix;
+
+struct gr_mix::Q8Weights { rtc_half d; i8 q[32]; };
+static_assert(sizeof(Q8Weights) == 34 && sizeof(Q8Values) == 36);
+
+RTC_INLINE int dot8(const int (&w)[2], const int (&x)[2])
+{
+    const int d = __builtin_amdgcn_sudot4(true, w[0], true, x[0], 0, false);
+    return __builtin_amdgcn_sudot4(true, w[1], true, x[1], d, false);
+}
+
+// int8 codes of 32 consecutive values, one to a lane
+RTC_INLINE void quantize(float v, Q8Values* y)
+{
+    const float mx = xor_max<1, 32>(rtc_fabsf(v));
+    const float inv = mx > 0.0f ? 127.0f * __builtin_amdgcn_rcpf(mx) : 0.0f;
+    const int lane = threadIdx.x % 32;
+    y->q[lane] = (i8) __float2int_rn(v * inv);
+    if (lane == 0) y->d = mx * (1.0f / 127.0f);
+}
+
+// Two consecutive ints of a block's codes
+RTC_INLINE void codes(const i8* q, int i, int (&v)[2]) { __builtin_memcpy(v, q + 4 * i, sizeof(v)); }
+
+// Sums of N values over the wave, N a power of two up to 8: lane l ends with sum l / (32 / N)
+template <int OFFSET, int COUNT>
+RTC_INLINE float scatter_sum(float* s, int lane)
+{
+    if constexpr (OFFSET == 0) return s[0];
+    else if constexpr (COUNT == 1)
+    {
+        s[0] += rtc_shfl_xor(s[0], OFFSET);
+        return scatter_sum<OFFSET / 2, 1>(s, lane);
+    }
+    else
+    {
+        const bool upper = (lane & OFFSET) != 0;
+        RTC_UNROLL
+        for (int i = 0; i < COUNT / 2; ++i)
+        {
+            const float mine = upper ? s[COUNT / 2 + i] : s[i];
+            const float theirs = upper ? s[i] : s[COUNT / 2 + i];
+            s[i] = mine + rtc_shfl_xor(theirs, OFFSET);
+        }
+        return scatter_sum<OFFSET / 2, COUNT / 2>(s, lane);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(THREADS) void gr_mix_q8_rtc(Args a, State* st)
+{
+    constexpr int R = K_ROWS;
+    constexpr unsigned D = K_HIDDEN, LR = K_RANK;
+    constexpr unsigned DIM_BLOCKS = H * D / 32;     // blocks of a down row
+    constexpr unsigned LR_BLOCKS = LR / 32;         // and of an up row
+    constexpr unsigned TILES = LR / WAVES;          // a down row to a wave
+    constexpr unsigned UNITS = D / 32;              // 32 columns of all streams
+    constexpr unsigned ROWS = R * H;
+    constexpr unsigned HELD = D / THREADS;
+    constexpr int NS = R <= 2 ? 2 : R <= 4 ? 4 : 8;
+    static_assert(D % THREADS == 0 && DIM_BLOCKS % 32 == 0 && LR % 32 == 0 && LR_BLOCKS >= 8 && LR_BLOCKS <= 16);
+    static_assert(D <= MAX_D && LR <= MAX_LR && R <= MAX_R && ROWS <= THREADS);
+
+    weights_mark(a.mark, blockIdx.x);
+    __shared__ float shared[RTC_MAX(ROWS * HELD, WAVES)];
+    __shared__ unsigned item;
+    __shared__ bool last;
+    __shared__ Q8Values lo_s[R * LR_BLOCKS];
+    __shared__ Q8Values xn_s[R == 1 ? DIM_BLOCKS : 1];  // one row's down input, staged by each block that takes a down tile
+    __shared__ float gate_s[R][H][32];
+    const int lane = (int) (threadIdx.x % 32);
+    const unsigned wave = threadIdx.x / 32;
+    bool xn_ready = false;
+
+    // Residual update of the sublayer before, and norm
+    for (unsigned u; (u = take(&st->taken[0], &item)) < ROWS;)
+    {
+        const unsigned t = u / H, s = u % H;
+        float* dst = a.streams + (u64) u * D + threadIdx.x;
+        float r[HELD], y[HELD], g[HELD];
+        RTC_UNROLL
+        for (unsigned c = 0; c < HELD; ++c)
+        {
+            r[c] = dst[c * THREADS];
+            g[c] = a.norm_w[s * D + c * THREADS + threadIdx.x];
+        }
+        if (a.y_prev)
+        {
+            const u64 y0 = (u64) t * D + threadIdx.x;
+            if (a.y_half)
+            {
+                RTC_UNROLL
+                for (unsigned c = 0; c < HELD; ++c) y[c] = rtc_h_to_f(((const rtc_half*) a.y_prev)[y0 + c * THREADS]);
+            }
+            else
+            {
+                RTC_UNROLL
+                for (unsigned c = 0; c < HELD; ++c) y[c] = ((const float*) a.y_prev)[y0 + c * THREADS];
+            }
+            const float w = a.post_prev[u];
+            RTC_UNROLL
+            for (unsigned c = 0; c < HELD; ++c)
+            {
+                r[c] = fmaf(w, y[c], r[c]);
+                dst[c * THREADS] = r[c];
+            }
+        }
+        float ss = 0.0f;
+        RTC_UNROLL
+        for (unsigned c = 0; c < HELD; ++c) ss = fmaf(r[c], r[c], ss);
+        ss = wave_sum_lane0(ss);
+        __syncthreads();
+        if (lane == 0) shared[wave] = ss;
+        __syncthreads();
+        ss = 0.0f;
+        RTC_UNROLL
+        for (unsigned w = 0; w < WAVES; ++w) ss += shared[w];
+        const float scale = rsqrtf(ss / (float) D + a.eps);
+        RTC_UNROLL
+        for (unsigned c = 0; c < HELD; ++c)
+        {
+            const unsigned i = threadIdx.x + c * THREADS;
+            const float v = r[c] * scale * g[c];
+            a.xn[(u64) u * D + i] = v;
+            quantize(v, a.xq + (u * D + i) / 32);
+        }
+        finish(&st->done[0], ROWS);
+    }
+
+    // Down projection: one row to a wave
+    for (unsigned tile; (tile = take(&st->taken[1], &item)) < TILES;)
+    {
+        const unsigned row = tile * WAVES + wave;
+        const Q8Weights* weights = a.down + (u64) row * DIM_BLOCKS + lane / 4;
+        const int part = (lane & 3) * 2;
+        if constexpr (R == 1)
+        {
+            // The weights (up to 32 steps) load before the norm is done, ahead of the up projection's, and the input comes
+            // from shared memory: any read, cached or not, waits some 10 us behind the weights
+            constexpr int STEPS = (int) DIM_BLOCKS / 8;
+            constexpr int AHEAD = STEPS < 32 ? STEPS : 32;
+            int w[AHEAD][2];
+            rtc_half dw[AHEAD];
+            const auto load = [&](int j)
+            {
+                dw[j % AHEAD] = weights[8 * j].d;
+                codes(weights[8 * j].q, part, w[j % AHEAD]);
+            };
+            RTC_UNROLL
+            for (int j = 0; j < AHEAD; ++j) load(j);
+            if (threadIdx.x == 0) __hip_atomic_fetch_add(&st->loading, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            wait_for(&st->done[0], ROWS);
+            if (!xn_ready)
+            {
+                for (unsigned k = threadIdx.x; k < DIM_BLOCKS; k += THREADS) xn_s[k] = a.xq[k];
+                __syncthreads();
+                xn_ready = true;
+            }
+            float sum = 0.0f;
+            RTC_UNROLL
+            for (int first = 0; first < STEPS; first += 4)
+            {
+                RTC_UNROLL
+                for (int j = first; j < first + 4; ++j)
+                {
+                    const Q8Values& x = xn_s[8 * j + lane / 4];
+                    int v[2];
+                    codes(x.q, part, v);
+                    sum = keep(fmaf(rtc_h_to_f(dw[j % AHEAD]) * (float) dot8(w[j % AHEAD], v), x.d, sum));
+                }
+                RTC_UNROLL
+                for (int j = first; j < first + 4; ++j)
+                    if (j + AHEAD < STEPS) load(j + AHEAD);
+            }
+            sum = wave_sum_lane0(sum);
+            if (lane == 0) st->down[row] = sum;
+        }
+        else
+        {
+            // The first weights do not depend on the norm: they load while it runs
+            constexpr int AHEAD = 2;
+            int w[AHEAD][2];
+            rtc_half dw[AHEAD];
+            const auto load = [&](int first)
+            {
+                RTC_UNROLL
+                for (int j = 0; j < AHEAD; ++j)
+                {
+                    dw[j] = weights[first + 8 * j].d;
+                    codes(weights[first + 8 * j].q, part, w[j]);
+                }
+            };
+            load(0);
+            wait_for(&st->done[0], ROWS);
+            float sum[R] = {};
+            #pragma nounroll    // the loads of all iterations at once do not fit the registers
+            for (int first = 0; first < (int) DIM_BLOCKS; first += 8 * AHEAD)
+            {
+                int v[AHEAD][R][2];
+                float dx[AHEAD][R];
+                if (first != 0) load(first);
+                RTC_UNROLL
+                for (int j = 0; j < AHEAD; ++j)
+                {
+                    RTC_UNROLL
+                    for (int t = 0; t < R; ++t)
+                    {
+                        const Q8Values& x = a.xq[t * DIM_BLOCKS + first + 8 * j + lane / 4];
+                        dx[j][t] = x.d;
+                        codes(x.q, part, v[j][t]);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                RTC_UNROLL
+                for (int j = 0; j < AHEAD; ++j)
+                {
+                    const float d = rtc_h_to_f(dw[j]);
+                    RTC_UNROLL
+                    for (int t = 0; t < R; ++t) sum[t] = fmaf(dx[j][t], d * (float) dot8(w[j], v[j][t]), sum[t]);
+                }
+            }
+            RTC_UNROLL
+            for (int t = 0; t < R; ++t)
+            {
+                sum[t] = wave_sum_lane0(sum[t]);
+                if (lane == 0) st->down[t * LR + row] = sum[t];
+            }
+        }
+        finish(&st->done[1], TILES);
+    }
+
+    // SiLU into shared memory, then 32 rows of the up projection for each stream (16 to a wave) and, a row of x to a wave,
+    // the gated mean of the streams and the inject sums. A unit loads its weights as soon as it is taken
+    constexpr int AHEAD = R <= 4 ? 16 : 8;
+    bool lo_ready = false;
+    for (unsigned unit; (unit = take(&st->taken[2], &item)) < UNITS;)
+    {
+        // Four lanes to a block; past eight blocks (rank 320: two more) the first lanes take the remaining ones too
+        constexpr bool SECOND = LR_BLOCKS > 8;
+        const int kb0 = lane / 4, kq = (lane % 4) * 2;
+        const bool second = SECOND && lane < (int) (LR_BLOCKS - 8) * 4;
+        const int kb1 = second ? kb0 + 8 : kb0;
+        const unsigned s = wave / 2, e0 = (wave % 2) * 16;
+        const Q8Weights* rows = a.up + ((u64) s * D + unit * 32 + e0) * LR_BLOCKS;
+        int w0[AHEAD][2], w1[SECOND ? AHEAD : 1][2];
+        rtc_half dw0[AHEAD], dw1[SECOND ? AHEAD : 1];
+        const auto load = [&](int r0)
+        {
+            RTC_UNROLL
+            for (int r = 0; r < AHEAD; ++r)
+            {
+                const Q8Weights* wr = rows + (r0 + r) * LR_BLOCKS;
+                codes(wr[kb0].q, kq, w0[r]);
+                dw0[r] = wr[kb0].d;
+                if constexpr (SECOND)
+                {
+                    codes(wr[kb1].q, kq, w1[r]);
+                    dw1[r] = wr[kb1].d;
+                }
+            }
+        };
+        if (R == 1) wait_for(&st->loading, TILES);      // the weights of the down rows are needed first
+        load(0);
+        wait_for(&st->done[0], ROWS);
+        const unsigned i = unit * 32 + lane;
+        float x[H], wi[H][H];
+        if (wave < R)
+        {
+            RTC_UNROLL
+            for (unsigned q = 0; q < H; ++q) x[q] = a.xn[((u64) wave * H + q) * D + i];
+            if (a.inject_w)
+            {
+                RTC_UNROLL
+                for (unsigned o = 0; o < H; ++o)
+                    RTC_UNROLL
+                    for (unsigned q = 0; q < H; ++q) wi[o][q] = a.inject_w[((u64) o * H + q) * D + i];
+            }
+        }
+        if (!lo_ready)
+        {
+            wait_for(&st->done[1], TILES);
+            for (unsigned k = threadIdx.x; k < R * LR; k += THREADS)
+            {
+                const float v = st->down[k] * (1.0f / H);
+                quantize(v * sigmoid(v), lo_s + k / 32);
+            }
+            __syncthreads();
+            lo_ready = true;
+        }
+        int v0[R][2], v1[SECOND ? R : 1][2];
+        float dx0[R], dx1[SECOND ? R : 1];
+        RTC_UNROLL
+        for (int t = 0; t < R; ++t)
+        {
+            const Q8Values& x0 = lo_s[t * LR_BLOCKS + kb0];
+            codes(x0.q, kq, v0[t]);
+            dx0[t] = x0.d;
+            if constexpr (SECOND)
+            {
+                const Q8Values& x1 = lo_s[t * LR_BLOCKS + kb1];
+                codes(x1.q, kq, v1[t]);
+                dx1[t] = x1.d;
+            }
+        }
+        RTC_UNROLL
+        for (int r0 = 0; r0 < 16; r0 += AHEAD)
+        {
+            if (r0 != 0) load(r0);
+            RTC_UNROLL
+            for (int r = 0; r < AHEAD; ++r)
+            {
+                float sum[NS];
+                RTC_UNROLL
+                for (int t = 0; t < NS; ++t)
+                {
+                    sum[t] = 0.0f;
+                    if (t >= R) continue;
+                    sum[t] = rtc_h_to_f(dw0[r]) * (float) dot8(w0[r], v0[t]) * dx0[t];
+                    if constexpr (SECOND)
+                        if (second) sum[t] = fmaf(rtc_h_to_f(dw1[r]) * (float) dot8(w1[r], v1[t]), dx1[t], sum[t]);
+                }
+                if constexpr (R == 1)
+                {
+                    const float v = wave_sum_lane0(sum[0]);
+                    if (lane == 0) gate_s[0][s][e0 + r0 + r] = v;
+                }
+                else
+                {
+                    const float v = scatter_sum<16, NS>(sum, lane);
+                    const int t = lane / (32 / NS);
+                    if (lane % (32 / NS) == 0 && t < R) gate_s[t][s][e0 + r0 + r] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (wave < R)
+        {
+            float m = 0.0f;
+            RTC_UNROLL
+            for (unsigned q = 0; q < H; ++q) m = fmaf(x[q], sigmoid(gate_s[wave][q][lane]), m);
+            a.mixed[(u64) wave * D + i] = rtc_f_to_h(m * (1.0f / H));
+            if (a.inject_w)
+            {
+                RTC_UNROLL
+                for (unsigned o = 0; o < H; ++o)
+                {
+                    float d = 0.0f;
+                    RTC_UNROLL
+                    for (unsigned q = 0; q < H; ++q) d = fmaf(wi[o][q], x[q], d);
+                    d = wave_sum_lane0(d);
+                    if (lane == 0) st->dots[(wave * H + o) * UNITS + unit] = d;
+                }
+            }
+        }
+        if (!a.inject_w) continue;
+
+        // The last unit adds up the inject sums: eight waves' to a thread, then a row's
+        const bool l = finish(&st->done[2], UNITS);
+        if (threadIdx.x == 0) last = l;
+        __syncthreads();
+        if (!last) continue;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        for (unsigned k = threadIdx.x; k < ROWS * HELD; k += THREADS)
+        {
+            const float* d = st->dots + (k / HELD) * UNITS + (k % HELD) * WAVES;
+            float v = 0.0f;
+            RTC_UNROLL
+            for (unsigned w = 0; w < WAVES; ++w) v += d[w];
+            shared[k] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x < ROWS)
+        {
+            float v = 0.0f;
+            RTC_UNROLL
+            for (unsigned p = 0; p < HELD; ++p) v += shared[threadIdx.x * HELD + p];
+            a.post[threadIdx.x] = 2.0f * sigmoid(v * (1.0f / H));
+        }
+    }
+
+    if (finish(&st->exited, gridDim.x))
+    {
+        for (unsigned& c : st->taken) clear(&c);
+        for (unsigned& c : st->done) clear(&c);
+        clear(&st->loading);
+        clear(&st->exited);
+    }
+}
