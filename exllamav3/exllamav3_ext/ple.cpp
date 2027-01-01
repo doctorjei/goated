@@ -21,6 +21,12 @@ namespace {
 
 constexpr int PLE_THREADS = 256;
 
+// Decode steps of ple_decode_step_rtc: tokens at once, and the columns of its conv's state
+constexpr int PLE_STEP_MAX = 8;
+constexpr int PLE_TAPS = 4;
+constexpr int PLE_TAP_STEP = 3;
+constexpr int PLE_WINDOW = (PLE_TAPS - 1) * PLE_TAP_STEP;
+
 }  // namespace
 
 void ple_gate_gr
@@ -208,6 +214,119 @@ void ple_forward_streams
     at::add_out(d2, gated.view({bsz, seq, hc}), conv_out);
 }
 
+void ple_forward_streams_prefill
+(
+    at::Tensor streams,                          // (S, H, D) fp32 contiguous, updated in place
+    const at::Tensor& emb,                       // (S, ple_dim) half contiguous
+    const at::Tensor& key_w,                     // (ple_dim, H * D) half
+    const at::Tensor& value_w,                   // (ple_dim, D) half
+    const at::Tensor& norm_key_w,                // (H * D) half/bf16 contiguous
+    const at::Tensor& norm_query_w,
+    const at::Tensor& norm_conv_w,
+    const at::Tensor& conv_w,                    // (H * D, 1, taps) half contiguous
+    const c10::optional<at::Tensor>& conv_state, // (H * D, window) half, or none for zeros
+    const c10::optional<at::Tensor>& keep,       // (S) fp32 contiguous, factor of each token's update, or none
+    double rms_eps,
+    double norm_bias,
+    double gate_scale,
+    int64_t conv_dilation,
+    at::Tensor tail                              // (H * D, n <= window + S) half out: the last columns of [state | new tokens]
+)
+{
+    py::gil_scoped_release release;
+    const Exl3DeviceGuard device_guard(streams.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(streams, kFloat);
+    TORCH_CHECK_DTYPE(emb, kHalf);
+    TORCH_CHECK_DTYPE(conv_w, kHalf);
+    TORCH_CHECK_DTYPE(tail, kHalf);
+    TORCH_CHECK(streams.dim() == 3 && streams.is_contiguous(), "ple_forward_streams_prefill: streams must be contiguous (S, H, D)");
+    const int64_t S = streams.size(0);
+    const int64_t H = streams.size(1);
+    const int64_t D = streams.size(2);
+    const int64_t hc = H * D;
+    TORCH_CHECK(D > 0 && D % 4 == 0, "ple_forward_streams_prefill: D must be a positive multiple of 4");
+    TORCH_CHECK(emb.dim() == 2 && emb.size(0) == S, "ple_forward_streams_prefill: emb must be (S, ple_dim)");
+    TORCH_CHECK(conv_w.dim() == 3 && conv_w.size(0) == hc && conv_w.size(1) == 1 && conv_w.size(2) >= 1 && conv_w.is_contiguous(),
+                "ple_forward_streams_prefill: conv_w must be contiguous (H * D, 1, taps)");
+    const int64_t window = (conv_w.size(2) - 1) * conv_dilation;
+    const auto w_dtype = norm_key_w.dtype();
+    TORCH_CHECK(w_dtype == at::kHalf || w_dtype == at::kBFloat16, "ple_forward_streams_prefill: norm weights must be half or bfloat16");
+    for (const at::Tensor* w : { &norm_key_w, &norm_query_w, &norm_conv_w })
+        TORCH_CHECK(w->is_contiguous() && w->numel() == hc && w->dtype() == w_dtype,
+                    "ple_forward_streams_prefill: norm weights must be contiguous (H * D) with matching dtype");
+    TORCH_CHECK(!conv_state || (conv_state->sizes() == at::IntArrayRef({hc, window}) && conv_state->dtype() == at::kHalf),
+                "ple_forward_streams_prefill: conv_state must be (H * D, window) half");
+    TORCH_CHECK(!keep || (keep->dim() == 1 && keep->size(0) == S && keep->is_contiguous() && keep->dtype() == at::kFloat),
+                "ple_forward_streams_prefill: keep must be contiguous (S) float32");
+    TORCH_CHECK(tail.dim() == 2 && tail.size(0) == hc && tail.size(1) <= window + S,
+                "ple_forward_streams_prefill: tail must be (H * D, n) with n up to the window plus S");
+    if (!H) return;
+
+    at::Tensor rows = at::empty({window + S, hc}, emb.options());
+    if (window)
+    {
+        at::Tensor head = rows.narrow(0, 0, window);
+        if (conv_state) head.copy_(conv_state->t());
+        else            head.zero_();
+    }
+    if (S)
+    {
+        at::Tensor key = at::matmul(emb, key_w).contiguous();
+        at::Tensor value = at::matmul(emb, value_w).contiguous();
+        at::Tensor gates = at::empty({S, H}, streams.options());
+        void* new_rows = (uint16_t*) rows.data_ptr() + window * hc;
+
+        const int w_bf16 = w_dtype == at::kBFloat16;
+        auto gate_kern = rtc_get_or_compile(
+            streams.get_device(), "ple_prefill_gate_bf" + std::to_string(w_bf16), {"rtc_kernels/ple.cuh"}, "ple_prefill_gate_rtc",
+            {{"KERNEL_KIND", "2"}, {"K_W_BF16", std::to_string(w_bf16)}}, {}, PLE_THREADS, 1, 1);
+        auto conv_kern = rtc_get_or_compile(
+            streams.get_device(), "ple_prefill_conv", {"rtc_kernels/ple.cuh"}, "ple_prefill_conv_rtc",
+            {{"KERNEL_KIND", "3"}}, {}, PLE_THREADS, 1, 1);
+
+        void* streams_ptr = streams.data_ptr();
+        const void* key_ptr = key.data_ptr();
+        const void* value_ptr = value.data_ptr();
+        const void* norm_key_ptr = norm_key_w.data_ptr();
+        const void* norm_query_ptr = norm_query_w.data_ptr();
+        const void* norm_conv_ptr = norm_conv_w.data_ptr();
+        void* gates_ptr = gates.data_ptr();
+        const void* rows_ptr = rows.data_ptr();
+        const void* conv_w_ptr = conv_w.data_ptr();
+        const void* keep_ptr = keep ? keep->data_ptr() : nullptr;
+        int S_i = (int) S;
+        int H_i = (int) H;
+        int D_i = (int) D;
+        int taps = (int) conv_w.size(2);
+        int dilation = (int) conv_dilation;
+        float eps_f = (float) rms_eps;
+        float bias_f = (float) norm_bias;
+        float gate_f = (float) gate_scale;
+
+        void* gate_args[] =
+        {
+            &streams_ptr, &key_ptr, &value_ptr, &norm_key_ptr, &norm_query_ptr, &norm_conv_ptr, &gates_ptr, &new_rows,
+            &H_i, &D_i, &eps_f, &bias_f, &gate_f
+        };
+        gate_kern->launch((int) (S * H), 1, 1, gate_args, stream);
+
+        void* conv_args[] =
+        {
+            &streams_ptr, &value_ptr, &gates_ptr, &rows_ptr, &conv_w_ptr, &keep_ptr, &S_i, &H_i, &D_i, &taps, &dilation
+        };
+        conv_kern->launch((int) CEIL_DIVIDE(S * hc, 4 * PLE_THREADS), 1, 1, conv_args, stream);
+    }
+    if (tail.size(1)) tail.copy_(rows.narrow(0, window + S - tail.size(1), tail.size(1)).t());
+}
+
+bool ple_decode_step_ok(int64_t D, int64_t taps, int64_t dilation)
+{
+    // One thread to four columns, and at least as many warps as tokens
+    return taps == PLE_TAPS && dilation == PLE_TAP_STEP && D % 128 == 0 && D >= 128 * PLE_STEP_MAX && D <= 4096;
+}
+
 void ple_forward_streams_decode
 (
     at::Tensor streams,
@@ -225,7 +344,9 @@ void ple_forward_streams_decode
     double norm_bias,
     double gate_scale,
     int64_t conv_dilation,
-    double keep_scale
+    double keep_scale,
+    int64_t state_at,
+    bool history
 )
 {
     py::gil_scoped_release release;
@@ -292,11 +413,45 @@ void ple_forward_streams_decode
         norm_conv_ptr = norm_conv_w->data_ptr();
     }
 
+    const bool step = has_conv && conv_state_ptr && S <= PLE_STEP_MAX && ple_decode_step_ok(D, conv_k, conv_dilation);
+    TORCH_CHECK(step ? 0 <= state_at && state_at + PLE_WINDOW <= conv_state->size(1) &&
+                       (!history || PLE_WINDOW + S <= conv_state->size(1) + 1) : !state_at && (!history || !has_conv),
+                "ple_forward_streams_decode: bad state window, or no history for this conv");
+
     at::Tensor emb2 = emb.view({S, emb.size(2)});
     at::mm_out(key_buf, emb2, key_w);
     at::mm_out(val_buf, emb2, value_w);
 
     int w_bf16 = w_dtype == at::kBFloat16 ? 1 : 0;
+    void* streams_ptr = streams.data_ptr();
+    const void* key_ptr = key_buf.data_ptr();
+    const void* val_ptr = val_buf.data_ptr();
+    const void* norm_key_ptr = norm_key_w.data_ptr();
+    const void* norm_query_ptr = norm_query_w.data_ptr();
+    int S_i = (int) S;
+    int H_i = (int) H;
+    int D_i = (int) D;
+    int conv_dil_i = (int) conv_dilation;
+    float eps_f = (float) rms_eps;
+    float bias_f = (float) norm_bias;
+    float gate_f = (float) gate_scale;
+    float keep_f = (float) keep_scale;
+
+    if (step)
+    {
+        auto kern = rtc_get_or_compile(
+            streams.get_device(), "ple_decode_step_bf" + std::to_string(w_bf16) + "_s" + std::to_string(S) + "_d" + std::to_string(D), {"rtc_kernels/ple.cuh"}, "ple_decode_step_rtc",
+            {{"KERNEL_KIND", "4"}, {"K_W_BF16", std::to_string(w_bf16)}, {"K_S", std::to_string(S)}}, {}, D_i / 4, 1, 1);
+        int state_at_i = (int) state_at;
+        void* args[] =
+        {
+            &streams_ptr, &key_ptr, &val_ptr, &norm_key_ptr, &norm_query_ptr, &norm_conv_ptr, &conv_w_ptr, &conv_state_ptr,
+            &H_i, &D_i, &state_stride, &state_at_i, &history, &eps_f, &bias_f, &gate_f, &keep_f
+        };
+        kern->launch(H_i, 1, 1, args, stream);
+        return;
+    }
+
     int hc_flag = has_conv ? 1 : 0;
     char key[64];
     snprintf(key, sizeof(key), "ple_decode_bf%d_c%d", w_bf16, hc_flag);
@@ -314,20 +469,6 @@ void ple_forward_streams_decode
         PLE_THREADS, 1, 1,
         0
     );
-
-    void* streams_ptr = streams.data_ptr();
-    const void* key_ptr = key_buf.data_ptr();
-    const void* val_ptr = val_buf.data_ptr();
-    const void* norm_key_ptr = norm_key_w.data_ptr();
-    const void* norm_query_ptr = norm_query_w.data_ptr();
-    int S_i = (int) S;
-    int H_i = (int) H;
-    int D_i = (int) D;
-    int conv_dil_i = (int) conv_dilation;
-    float eps_f = (float) rms_eps;
-    float bias_f = (float) norm_bias;
-    float gate_f = (float) gate_scale;
-    float keep_f = (float) keep_scale;
 
     void* args[] =
     {
