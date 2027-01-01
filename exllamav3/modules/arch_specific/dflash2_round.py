@@ -70,6 +70,9 @@ class DFlash2Round:
     # pays while the text keeps to them: from an anchor among them, with at most one other token in this many
     HEAD_WINDOW = 32
 
+    # Drafts are sampled from this temperature on. Below it, greedy ones are accepted as often
+    SAMPLE_TEMPERATURE = 0.8
+
     def __init__(self, model, state, tokenizer):
         """Raises Unsupported (or an AssertionError from the bundles) where the modules have to run"""
         def need(ok):
@@ -189,12 +192,12 @@ class DFlash2Round:
 
 
     def launch(self, state, position: int, recent: list[int], draft_sample: dict | None = None) -> DraftAhead | None:
-        """Draft after the last of the recent tokens, at position; greedily without draft_sample. None when the ring has to move first"""
+        """Draft after the last of the recent tokens, at position; greedily without draft_sample or at a low temperature. None when the ring has to move first"""
         cache_pos = position - state.window_beg
         if cache_pos + self.rows > self.ring_rows:
             return None
         sampling = {}
-        if draft_sample is not None:
+        if draft_sample is not None and draft_sample["inv_temp"].item() <= 1 / self.SAMPLE_TEMPERATURE:
             sampling = dict(inv_temp = draft_sample["inv_temp"].item(), minp_log = draft_sample["minp_log"].item(), seed = draft_sample["seed"])
         ticket = self.bc.launch(recent[-1], cache_pos, position, self.block_tables[(state.slot,)], self.small_head(recent), DRAFT_SCREEN_SIGMAS, **sampling)
         return DraftAhead(self, state, position, 0, position, recent[-1], ticket, bool(sampling))
