@@ -52,7 +52,8 @@ class Generator:
     _decode_hot = False
     _draft_probs = None
 
-    # Scratch of _launch_greedy
+    # Draft launched ahead of the host's bookkeeping (_draft_next), and the scratch of _launch_greedy
+    _draft_ahead = None
     _greedy_workspace = None
 
     def __init__(
@@ -1590,10 +1591,65 @@ class Generator:
         return self.draft_ids_pinned[:, :window]
 
 
+    def _compiled_round(self, jobs: list):
+        """The drafter's round as compiled calls (see DFlash2Round), when it has one and a single sequence is decoding"""
+        make = getattr(self.draft_model, "compiled_round", None)
+        if make is None or not self.draft_recurrent or self._sparse_flag:
+            return None
+        if len(jobs) != 1 or len(jobs[0].sequences) != 1 or jobs[0].recurrent_state is None:
+            return None
+        return make(jobs[0].recurrent_state.draft, self.tokenizer)
+
+
+    @staticmethod
+    def _recent_ids(seq, n: int) -> list[int]:
+        end = len(seq.sequence_ids)
+        return seq.sequence_ids.torch_slice(max(0, end - n), end).view(-1).tolist()
+
+
+    def _draft_next(self, jobs: list, position: int, states: list, draft_tokens: torch.Tensor | None, samples: list[tuple]):
+        """
+        A verification pass over the token at position and the drafts after it gave these samples (_stage_samples): hand the drafter
+        its context rows and launch the next draft right away, so that the device drafts while the host works through the results.
+        The rows are those of every draft that matches; should the job take fewer (a stop, a checkpoint), or go on from elsewhere,
+        the draft is dropped. Returns what was launched, or None where update_kv_from_target has to do its part
+        """
+        self._draft_ahead = None
+        rnd = self._compiled_round(jobs) if self.dflash_draft and samples else None
+        if rnd is None or any(sample[0].numel() != 1 for sample in samples):
+            return None
+        tokens = [sample[0].item() for sample in samples]
+        n = 1
+        if draft_tokens is not None:
+            for t in draft_tokens[0].tolist():
+                if tokens[n - 1] != t: break
+                n += 1
+        self._draft_ahead = rnd.advance(
+            jobs[0].recurrent_state.draft, position, states, tokens[:n], self._recent_ids(jobs[0].sequences[0], rnd.HEAD_WINDOW)
+        )
+        return self._draft_ahead
+
+
     # TODO: Refactor, share code with other draft fns
     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
+        ahead, self._draft_ahead = self._draft_ahead, None
+
+        # One sequence, compiled: the draft launched after the last verification pass, or a new one
+        jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        rnd = self._compiled_round(jobs)
+        if rnd is not None:
+            seq, state = jobs[0].sequences[0], jobs[0].recurrent_state.draft
+            if jobs[0].time_first_token is None:
+                cuda_sync_active()
+                jobs[0].time_first_token = time.time()
+            recent = self._recent_ids(seq, rnd.HEAD_WINDOW)
+            if ahead is None or not ahead.holds(state, seq.kv_position, recent[-1]):
+                ahead = rnd.launch(state, seq.kv_position, recent)
+            if ahead is not None:
+                ids, conf = ahead.collect()
+                return self._cut_draft(ids[:, 1:], conf, window)
 
         # Get shape of active batch
         batch_size = 0
@@ -1663,7 +1719,6 @@ class Generator:
             params = params,
         )
         new_ids = self.draft_model.sample_from_state(out_state, params)
-        raw_len = new_ids.shape[1]
 
         # Draft models with a confidence head cap the usable draft length per round;
         # 0 means no draft position cleared the threshold, so skip drafting entirely
@@ -1676,6 +1731,13 @@ class Generator:
         # Crop out the first token after sampling to keep batch contiguous for lm_head
         new_ids = new_ids[:, 1:]
 
+        return self._cut_draft(new_ids, params.get("draft_conf"), window, params.get("draft_probs"))
+
+
+    def _cut_draft(self, new_ids: torch.Tensor, draft_conf: torch.Tensor | None, window: int, draft_probs: tuple | None = None) -> torch.Tensor | None:
+        """The drafts of a block (batch, block - 1) to verify, staged in pinned memory. None: verify none"""
+        batch_size = new_ids.shape[0]
+
         # Confidence-calibrated truncation: every verified position costs the target a row (on a MoE
         # target, the experts that row alone routes to), and it only pays off if everything before it
         # is accepted. Cut the batch window where the running product of estimated conditional
@@ -1683,7 +1745,6 @@ class Generator:
         # wanting less just reject earlier). The full block and its scores are kept so iterate_gen
         # can label the verified positions afterwards (including position 0 via the bonus token when
         # w_used == 0)
-        draft_conf = params.get("draft_conf")
         if self.draft_calibrator is not None and draft_conf is not None:
             conf = draft_conf[:batch_size, 1:].float().cpu()
             ids_full = new_ids[:batch_size, :].cpu()
@@ -1694,10 +1755,9 @@ class Generator:
                 return None
             window = w_used
 
-        dp = params.get("draft_probs")
-        if dp is not None:
-            dp_c, dp_p = dp
-            if dp_c.shape[1] == raw_len:
+        if draft_probs is not None:
+            dp_c, dp_p = draft_probs
+            if dp_c.shape[1] == new_ids.shape[1] + 1:
                 dp_c, dp_p = dp_c[:, 1:], dp_p[:, 1:]
             self._draft_probs = (dp_c[:batch_size, :window], dp_p[:batch_size, :window])
 
@@ -2366,7 +2426,7 @@ class Generator:
         requeuing_jobs = []
         accepted_lengths = []
         rewound_jobs = set()
-        self._greedy_pass = None
+        ahead = self._greedy_pass = None
         j = 0
 
         # Reject the trailing draft positions after the last accepted token at index i: count them, roll back the
@@ -2414,6 +2474,7 @@ class Generator:
                 launched.append((job, token_logits, self._stage_samples(job, token_logits, pinned[k:k + 1], alone = batch_size == 1, head = head)[0]))
             if launched:
                 self._sync_verify_pass(batch_logits.device)
+                ahead = self._draft_next(batch_jobs, seq_kvp[0], p_export_states, None, [s for _, _, s in launched])
                 # The sampled tokens are the next forward's inputs
                 self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
@@ -2511,6 +2572,7 @@ class Generator:
                     staged_jobs[id(job)] = (staged, rng_state, None)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
+            ahead = self._draft_next(batch_jobs, seq_kvp[0], p_export_states, draft_tokens, staged_jobs.get(id(batch_jobs[0]), ([],))[0])
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2756,7 +2818,11 @@ class Generator:
 
         # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
-        if self.dflash_draft:
+        if ahead is not None:
+            # The rows are in place (_draft_next); a row whose pair a checkpoint rewind replaced has no use for them
+            if id(batch_jobs[0]) not in rewound_jobs and batch_jobs[0].recurrent_state is not None:
+                ahead.settle(accepted_lengths[0])
+        elif self.dflash_draft:
             update_params = {
                 "block_table": block_index,
                 "cache_seqlens": p_cache_seqlens,

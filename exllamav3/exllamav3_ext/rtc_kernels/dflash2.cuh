@@ -2,6 +2,7 @@
 //   KERNEL_KIND == 0: dflash2_dynconv_rtc       (K_TX_FP32, K_TB_BF16, K_TO_FP32, K_ACCUM)
 //   KERNEL_KIND == 1: dflash2_selector_walk_rtc (K_TG_FP32, K_TC_BF16)
 //   KERNEL_KIND == 2: dflash2_topk_rtc          (K_FP32, K_K, K_E)
+//   KERNEL_KIND == 3: dflash2_ring_write_rtc    (K_TN_BF16, K_THREADS, DFLASH2_MAX_LAYERS)
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
@@ -342,7 +343,9 @@ void dflash2_topk_rtc
     int* __restrict__ part_ix,        // [bsz * rows, splits, K] scratch
     int* __restrict__ counters,       // [bsz * rows], zero on entry, zero on exit
     float* __restrict__ values,       // [bsz, rows, K]
-    i64* __restrict__ indices         // [bsz, rows, K]
+    i64* __restrict__ indices,        // [bsz, rows, K]
+    const int tail,                   // columns from here on stand for the tokens tail_shift further
+    const int tail_shift
 )
 {
     constexpr int VEC = 16 / (int) sizeof(Dflash2TopkT);
@@ -431,9 +434,92 @@ void dflash2_topk_rtc
     {
         i64 o = (i64) row_id * K_K + t;
         values[o] = o_v[t];
-        indices[o] = (i64) o_ix[t];
+        indices[o] = (i64) (o_ix[t] + (o_ix[t] >= tail ? tail_shift : 0));
     }
     if (t == 0) counters[row_id] = 0;
+}
+
+// ---------------------------------------------------------------------------
+// KERNEL_KIND == 3: dflash2_ring_write_rtc
+// ---------------------------------------------------------------------------
+#elif KERNEL_KIND == 3
+
+// Context rows of every layer into the window rings, in one launch. kv holds the projections of n rows, the keys of all
+// layers and then the values: (2 * layers, n, heads * head_dim). Keys get their head norm and their position in the steps of
+// rope_rtc (rtc_kernels/rope.cuh, NeoX layout, half precision in between), values are copied. A block of threads owns one head of one
+// row of one layer
+
+struct RingTable
+{
+    rtc_half* k[DFLASH2_MAX_LAYERS];
+    rtc_half* v[DFLASH2_MAX_LAYERS];
+    const void* norm[DFLASH2_MAX_LAYERS];
+};
+
+#if K_TN_BF16
+RTC_INLINE float ring_norm(const void* w, int i) { return rtc_bf16_to_f(((const u16*) w)[i]); }
+#else
+RTC_INLINE float ring_norm(const void* w, int i) { return rtc_h_to_f(((const rtc_half*) w)[i]); }
+#endif
+
+extern "C" __global__ __launch_bounds__(K_THREADS)
+void dflash2_ring_write_rtc
+(
+    const rtc_half* __restrict__ kv,
+    const RingTable ring,
+    const float* __restrict__ inv_freq,
+    const int layers,
+    const int n,
+    const int heads,
+    const int head_dim,
+    const i64 row,
+    const int position,
+    const float attn_factor,
+    const float eps
+)
+{
+    constexpr int THREADS = K_THREADS;
+    __shared__ rtc_half head[THREADS * 2];
+    __shared__ float sums[THREADS / 32];
+    const int l = blockIdx.x, r = blockIdx.y, h = blockIdx.z, t = threadIdx.x;
+    const int pairs = head_dim / 2;
+    const bool on = t < pairs;
+    const i64 size = (i64) n * heads * head_dim;
+    const i64 from = ((i64) r * heads + h) * head_dim;
+    const i64 to = ((row + r) * heads + h) * head_dim;
+
+    rtc_half2 p = {};
+    if (on)
+    {
+        ((rtc_half2*) (ring.v[l] + to))[t] = ((const rtc_half2*) (kv + (layers + l) * size + from))[t];
+        p = ((const rtc_half2*) (kv + l * size + from))[t];
+    }
+    const float a = rtc_h2_lo_f(p), b = rtc_h2_hi_f(p);
+    float sum = rtc_warp_reduce_sum_f(a * a + b * b);
+    if (t % 32 == 0) sums[t / 32] = sum;
+    __syncthreads();
+
+    sum = 0.0f;
+    for (int i = 0; i < THREADS / 32; ++i) sum += sums[i];
+    const float s = rsqrtf(sum / (float) head_dim + eps);
+    if (on)
+    {
+        head[t * 2] = rtc_f_to_h(a * s * ring_norm(ring.norm[l], t * 2));
+        head[t * 2 + 1] = rtc_f_to_h(b * s * ring_norm(ring.norm[l], t * 2 + 1));
+    }
+    __syncthreads();
+
+    if (on)
+    {
+        float sn, cs;
+        rtc_sincos_accurate(inv_freq[t] * __int2float_rn(position + r), &sn, &cs);
+        sn *= attn_factor;
+        cs *= attn_factor;
+        const float x = rtc_h_to_f(head[t]), y = rtc_h_to_f(head[t + pairs]);
+        rtc_half* out = ring.k[l] + to;
+        out[t] = rtc_f_to_h(x * cs - y * sn);
+        out[t + pairs] = rtc_f_to_h(y * cs + x * sn);
+    }
 }
 
 #endif

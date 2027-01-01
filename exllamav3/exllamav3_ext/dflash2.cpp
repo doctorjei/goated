@@ -212,6 +212,24 @@ void dflash2_topk
     at::Tensor& indices
 )
 {
+    dflash2_topk_tail(logits, vocab, scale, softcap, values, indices, vocab, vocab, c10::nullopt);
+}
+
+// tail, tail_id: the columns from tail on are the tokens from tail_id on (a prefix of the vocabulary and its last tokens)
+// counters: (bsz * rows) int32, all zero, which they are again afterwards; made here when not given
+void dflash2_topk_tail
+(
+    const at::Tensor& logits,
+    int64_t vocab,
+    double scale,
+    double softcap,
+    at::Tensor& values,
+    at::Tensor& indices,
+    int64_t tail,
+    int64_t tail_id,
+    const c10::optional<at::Tensor>& counters_
+)
+{
     const Exl3DeviceGuard device_guard(logits.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
@@ -244,7 +262,9 @@ void dflash2_topk
     auto opts_i = at::TensorOptions().dtype(at::kInt).device(logits.device());
     at::Tensor part_v = at::empty({(int64_t) num_rows * splits * k}, opts_f);
     at::Tensor part_ix = at::empty({(int64_t) num_rows * splits * k}, opts_i);
-    at::Tensor counters = at::zeros({num_rows}, opts_i);
+    TORCH_CHECK(!counters_ || (counters_.value().dtype() == at::kInt && counters_.value().numel() >= num_rows && counters_.value().is_contiguous()),
+                "dflash2_topk: counters must be contiguous int32, one per row");
+    at::Tensor counters = counters_ ? counters_.value() : at::zeros({num_rows}, opts_i);
 
     int fp32 = logits.dtype() == at::kFloat ? 1 : 0;
     char key[64];
@@ -276,11 +296,100 @@ void dflash2_topk
     void* cnt_ptr = counters.data_ptr();
     void* val_ptr = values.data_ptr();
     void* idx_ptr = indices.data_ptr();
+    int tail_i = (int) tail;
+    int tail_shift = (int) (tail_id - tail);
 
     void* args[] =
     {
         &logits_ptr, &stride_b, &stride_r, &rows, &splits, &vocab_i,
-        &scale_f, &softcap_f, &pv_ptr, &pix_ptr, &cnt_ptr, &val_ptr, &idx_ptr
+        &scale_f, &softcap_f, &pv_ptr, &pix_ptr, &cnt_ptr, &val_ptr, &idx_ptr,
+        &tail_i, &tail_shift
     };
     kern->launch(num_rows * splits, 1, 1, args, stream);
+}
+
+/*
+kv:         (2 * layers, n, heads * head_dim) fp16, contiguous
+k_rings, v_rings: per layer (.., heads, head_dim) fp16, contiguous; row: where the first context row goes, in rows
+k_norms:    per layer (head_dim) fp16 or bf16
+inv_freq:   (head_dim / 2) fp32
+position:   absolute position of the first context row
+*/
+
+// As in rtc_kernels/dflash2.cuh
+struct RingTable
+{
+    void* k[DFLASH2_MAX_LAYERS];
+    void* v[DFLASH2_MAX_LAYERS];
+    const void* norm[DFLASH2_MAX_LAYERS];
+};
+
+void dflash2_ring_write
+(
+    const at::Tensor& kv,
+    const std::vector<at::Tensor>& k_rings,
+    const std::vector<at::Tensor>& v_rings,
+    const std::vector<at::Tensor>& k_norms,
+    const at::Tensor& inv_freq,
+    int64_t row,
+    int64_t position,
+    float attn_factor,
+    float eps
+)
+{
+    const Exl3DeviceGuard device_guard(kv.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const int layers = (int) k_rings.size();
+    TORCH_CHECK(layers > 0 && layers <= DFLASH2_MAX_LAYERS && (int) v_rings.size() == layers && (int) k_norms.size() == layers,
+                "dflash2_ring_write: one key ring, value ring and key norm per layer, at most ", DFLASH2_MAX_LAYERS);
+    const int heads = (int) k_rings[0].size(-2), head_dim = (int) k_rings[0].size(-1);
+    TORCH_CHECK_DTYPE(kv, kHalf);
+    TORCH_CHECK_DTYPE(inv_freq, kFloat);
+    TORCH_CHECK(kv.dim() == 3 && kv.is_contiguous() && kv.size(0) == 2 * layers && kv.size(2) == heads * head_dim, "dflash2_ring_write: bad kv shape");
+    TORCH_CHECK(inv_freq.dim() == 1 && inv_freq.is_contiguous() && inv_freq.size(0) * 2 == head_dim, "dflash2_ring_write: inv_freq must cover the whole head");
+    TORCH_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256, "dflash2_ring_write: head_dim must be 64, 128 or 256");
+    const int n = (int) kv.size(1);
+    const at::ScalarType tn = k_norms[0].scalar_type();
+    TORCH_CHECK(tn == at::kHalf || tn == at::kBFloat16, "dflash2_ring_write: key norms must be fp16 or bf16");
+    RingTable ring = {};
+    for (int l = 0; l < layers; ++l)
+    {
+        for (const at::Tensor* t : {&k_rings[l], &v_rings[l]})
+            TORCH_CHECK(t->scalar_type() == at::kHalf && t->is_contiguous() && t->size(-2) == heads && t->size(-1) == head_dim &&
+                        row >= 0 && (row + n) * heads * head_dim <= t->numel(), "dflash2_ring_write: rows outside a ring, or rings of unequal form");
+        TORCH_CHECK(k_norms[l].scalar_type() == tn && k_norms[l].numel() == head_dim && k_norms[l].is_contiguous(), "dflash2_ring_write: bad key norm");
+        ring.k[l] = k_rings[l].data_ptr();
+        ring.v[l] = v_rings[l].data_ptr();
+        ring.norm[l] = k_norms[l].data_ptr();
+    }
+    if (!n) return;
+
+    const int bf16 = tn == at::kBFloat16 ? 1 : 0, threads = head_dim <= 128 ? 64 : 128;
+    char key[64];
+    snprintf(key, sizeof(key), "dflash2_ring_b%d_t%d", bf16, threads);
+    auto kern = rtc_get_or_compile(
+        kv.get_device(),
+        key,
+        {"rtc_kernels/dflash2.cuh"},
+        "dflash2_ring_write_rtc",
+        {
+            {"KERNEL_KIND", "3"},
+            {"K_TN_BF16", std::to_string(bf16)},
+            {"K_THREADS", std::to_string(threads)},
+            {"DFLASH2_MAX_LAYERS", std::to_string(DFLASH2_MAX_LAYERS)},
+        },
+        {},
+        threads, 1, 1,
+        0
+    );
+    const void* kv_ptr = kv.data_ptr();
+    const void* freq_ptr = inv_freq.data_ptr();
+    int position_i = (int) position;
+    void* args[] =
+    {
+        &kv_ptr, &ring, &freq_ptr, (void*) &layers, (void*) &n, (void*) &heads, (void*) &head_dim,
+        &row, &position_i, &attn_factor, &eps
+    };
+    kern->launch(layers, n, heads, args, stream);
 }

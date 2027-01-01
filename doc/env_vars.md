@@ -1383,6 +1383,11 @@ weights (fp16 or EXL3 trellis) in pinned host memory instead of VRAM, computing 
 a zero-copy device alias. Trades vision-tower speed for VRAM. Set before loading the vision
 component.
 
+### `EXL3_DFLASH2_ROUND` (default: `1`)
+
+Runs a DFlash2 draft round as one C++ call where the drafter's modules allow it. Set to `0` to run
+the modules from Python.
+
 ### `EXL3_DFLASH2_HOST_CB` (default: `1`)
 
 Store the DFlash2 candidate selector's predecessor and successor codebooks (`[vocab, rank]`

@@ -291,5 +291,6 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("conv_slots") = c10::nullopt,
     py::arg("clip_positions") = c10::nullopt,
     py::arg("use_lora") = true,
-    py::arg("qsa_scores") = c10::nullopt
+    py::arg("qsa_scores") = c10::nullopt,
+    py::call_guard<py::gil_scoped_release>()
 );

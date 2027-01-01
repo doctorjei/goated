@@ -9,6 +9,7 @@ from ..model.model import Model
 from ..modules import RMSNorm, Attention, SlidingAttention, SWAState, GatedMLP
 from ..modules.arch_specific.dflash import DFlashInputLayer
 from ..modules.arch_specific.dflash2 import DFlash2Block, DFlash2DynConv, DFlash2Selector
+from ..modules.arch_specific.dflash2_round import DFlash2Round, compiled_round
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
 from .dflash import DFlashConfig, dflash_update_kv_from_target
@@ -329,6 +330,12 @@ class DFlash2Model(Model):
         lengths: list[int] = None,
     ):
         dflash_update_kv_from_target(self, target_hidden, cache, params, lengths)
+
+
+    def compiled_round(self, state: SWAState, tokenizer) -> DFlash2Round | None:
+        """This drafter's round as a single call for the sequence with this window state, or None where it takes
+        forward(), sample_from_state() and update_kv_from_target()"""
+        return compiled_round(self, state, tokenizer)
 
 
     def sample_from_state(

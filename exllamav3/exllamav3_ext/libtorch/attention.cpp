@@ -1661,7 +1661,6 @@ void BC_Attention::run
     const c10::optional<at::Tensor>& qsa_scores
 )
 {
-    py::gil_scoped_release release;
     Exl3DeviceGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
