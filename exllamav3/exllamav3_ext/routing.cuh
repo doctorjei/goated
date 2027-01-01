@@ -133,6 +133,20 @@ void routing_gemv
     cudaStream_t stream
 );
 
+// Zero between launches: the blocks done of a kernel whose last block selects
+at::Tensor& routing_fused_counter(int device);
+
+bool routing_std_fused_fits(int64_t m, int64_t k, int64_t num_experts, int64_t K);
+void routing_std_fused
+(
+    const at::Tensor& hidden,
+    const at::Tensor& gate_t,
+    at::Tensor scores,
+    at::Tensor topk_indices,
+    at::Tensor topk_weights,
+    int num_experts
+);
+
 void routing_std_logits
 (
     at::Tensor scores,

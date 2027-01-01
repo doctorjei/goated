@@ -27,11 +27,7 @@ constexpr int RGEMM32_ET = 4;
 constexpr int RGEMM32_RT = 4;
 constexpr int RGEMM32_WARPS = 4;
 
-#if defined(USE_ROCM)
-constexpr int RG_RDNA_WARPS = 2;
-constexpr int RGW_WARPS = 4;
-constexpr int RGW_U = 8;
-constexpr int RGEMV_ROWS_MAX = 8;
+}  // namespace
 
 at::Tensor& routing_fused_counter(int device)
 {
@@ -46,6 +42,14 @@ at::Tensor& routing_fused_counter(int device)
     }
     return it->second;
 }
+
+namespace {
+
+#if defined(USE_ROCM)
+constexpr int RG_RDNA_WARPS = 2;
+constexpr int RGW_WARPS = 4;
+constexpr int RGW_U = 8;
+constexpr int RGEMV_ROWS_MAX = 8;
 
 // Columns to a lane for routing_rows_ahead, 0 if k does not suit it
 int routing_ahead_cols(int k) { return k % 256 || k > 4096 ? 0 : k / 64; }
@@ -1013,4 +1017,55 @@ void routing_std_logits
         void* args[] = { &s_ptr, &idx_ptr, &wt_ptr, &pes_ptr, &num_experts, &K, &bsz };
         kern->launch(bsz, 1, 1, args, stream, (int) shmem);
     }
+}
+
+bool routing_std_fused_fits(int64_t m, int64_t k, int64_t num_experts, int64_t K)
+{
+    return m >= 1 && m <= 8 && (k == 2048 || k == 2560) && num_experts <= MAX_NUM_EXPERTS && K >= 1 && K <= MAX_K && K <= num_experts;
+}
+
+/*
+Softmax routing of up to 8 rows (routing_std_fused_fits)
+
+hidden: float16, shape (m, k)
+gate_t: transposed router gate, float16, shape (num_experts + n, k): rows past the experts' are projected as well
+scores: float32, shape (m, num_experts + n)
+topk_indices: int32, shape (m, K)
+topk_weights: float32, shape (m, K)
+*/
+
+void routing_std_fused
+(
+    const at::Tensor& hidden,
+    const at::Tensor& gate_t,
+    at::Tensor scores,
+    at::Tensor topk_indices,
+    at::Tensor topk_weights,
+    int num_experts
+)
+{
+    const Exl3DeviceGuard device_guard(scores.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(hidden, kHalf);
+    TORCH_CHECK_DTYPE(gate_t, kHalf);
+    TORCH_CHECK_DTYPE(scores, kFloat);
+    TORCH_CHECK_DTYPE(topk_indices, kInt);
+    TORCH_CHECK_DTYPE(topk_weights, kFloat);
+    TORCH_CHECK(hidden.dim() == 2 && gate_t.dim() == 2 && topk_indices.dim() == 2, "routing_std_fused: expected matrices");
+    const int64_t m = hidden.size(0), k = hidden.size(1), rows = gate_t.size(0), K = topk_indices.size(1);
+    const auto dense = [](const at::Tensor& t, int64_t numel) { return t.is_contiguous() && t.numel() == numel; };
+    TORCH_CHECK(routing_std_fused_fits(m, k, num_experts, K) && rows >= num_experts, "routing_std_fused: unsupported shape");
+    TORCH_CHECK(dense(hidden, m * k) && dense(gate_t, rows * k) && dense(scores, m * rows) &&
+                dense(topk_indices, m * K) && dense(topk_weights, m * K), "routing_std_fused: bad operands");
+    const std::string rows_m = std::to_string(m), cols = std::to_string(k / 64);
+    auto kern = rtc_get_or_compile(
+        hidden.get_device(), "routing_std_fused_m" + rows_m + "_c" + cols, {"rtc_kernels/routing.cuh"},
+        "routing_std_fused_rtc", {{"KERNEL_KIND", "18"}, {"K_M", rows_m}, {"K_COLS", cols}}, {}, RGEMV_WARPS * 32, 1, 1, 0
+    );
+    const void *xp = hidden.data_ptr(), *wp = gate_t.data_ptr();
+    void *sp = scores.data_ptr(), *ip = topk_indices.data_ptr(), *tp = topk_weights.data_ptr(), *cp = routing_fused_counter(hidden.get_device()).data_ptr();
+    int E = (int) rows, used = (int) K;
+    void* args[] = { &xp, &wp, &sp, &ip, &tp, &cp, &E, &num_experts, &used };
+    kern->launch(CEIL_DIVIDE(E, RGEMV_WARPS), 1, 1, args, stream);
 }

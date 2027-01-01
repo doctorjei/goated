@@ -17,14 +17,20 @@
 //   KERNEL_KIND == 15: moe_split_collect_add_vec4_rtc
 //   KERNEL_KIND == 16: moe_split_collect_add_rtc
 //   KERNEL_KIND == 17: routing_sel_norm_rtc
+//   KERNEL_KIND == 18: routing_std_fused_rtc          (K_M, K_COLS)
+//   KERNEL_KIND == 19: moe_front_rdna_rtc             (K_M, K_COLS)
+
+#ifndef KERNEL_KIND
+#define KERNEL_KIND 0
+#endif
 
 #include "rtc_types.cuh"
 #include "rtc_fp16.cuh"
 #include "rtc_ptx.cuh"
 #include "rtc_det_gemm.cuh"
 
-#ifndef KERNEL_KIND
-#define KERNEL_KIND 0
+#if KERNEL_KIND == 19
+    #include "rtc_exl3_group_rdna.cuh"
 #endif
 
 #define MAX_NUM_EXPERTS 512
@@ -278,7 +284,7 @@ RTC_INLINE float routing_gemv_rdna_w16_row
 }
 #endif
 
-#if RTC_ROCM && (KERNEL_KIND == 7 || KERNEL_KIND == 9 || KERNEL_KIND == 10)
+#if (RTC_ROCM && (KERNEL_KIND == 7 || KERNEL_KIND == 9 || KERNEL_KIND == 10)) || KERNEL_KIND >= 18
 #ifndef K_COLS
 #define K_COLS 0      // k / 64 if routing_rows_ahead takes this k
 #endif
@@ -322,8 +328,10 @@ RTC_INLINE void routing_rows_ahead(const rtc_half* x, const rtc_half* gate_t, T*
             }
         }
         // The loads after this step wait for its sums: the compiler otherwise puts all sums last, and x does not fit
+#if RTC_ROCM
         RTC_UNROLL
         for (int r = 0; r < M; ++r) asm volatile("" : "+v"(sum[r]));
+#endif
     }
     RTC_UNROLL
     for (int r = 0; r < M; ++r)
@@ -1553,4 +1561,106 @@ void routing_sel_norm_rtc
         weights[row * K + lane] = rtc_det_f_to_h(o * scaling_factor / sum);
 }
 
+// ---------------------------------------------------------------------------
+// KERNEL_KIND == 18: routing_std_fused_rtc
+// KERNEL_KIND == 19: moe_front_rdna_rtc
+// ---------------------------------------------------------------------------
+#elif KERNEL_KIND >= 18
+
+// Experts and weights of one row from its logits, by one warp, as routing_std_topk_kernel
+RTC_INLINE void routing_std_select(const float* logits, int* indices, float* weights, const int num_experts, const int K)
+{
+    const int lane = threadIdx.x % 32;
+    float e;
+    int out_idx;
+    warp_topk_shared(logits, nullptr, num_experts, K, e, out_idx);
+    const float max_logit = rtc_shfl(e, 0);     // lane 0 has the best
+    e = lane < K ? rtc_exp_det(e - max_logit) : 0.0f;
+    e /= rtc_warp_reduce_sum_first_k(e, K) + 1e-20f;
+    if (lane < K)
+    {
+        indices[lane] = out_idx;
+        weights[lane] = rtc_h_to_f(rtc_f_to_h(e));
+    }
+}
+
+// Softmax routing of a few rows by blocks 0 .. blocks - 1: the last one to arrive selects from the finished products as
+// routing_std_topk_kernel does, one warp to a row of x, and resets the counter. gate_t may have rows past the experts'
+// (the gate of a shared expert); their products are only stored
+template <int M, int COLS>
+RTC_INLINE void routing_std_fused_block
+(
+    const rtc_half* __restrict__ x,     // (M, k)
+    const rtc_half* __restrict__ gate_t, // (rows, k)
+    float* __restrict__ scores,         // (M, rows)
+    int* __restrict__ topk_indices,     // (M, K)
+    float* __restrict__ topk_weights,   // (M, K)
+    const int rows,
+    const int num_experts,
+    const int K,
+    i32* __restrict__ counter,
+    const int block,
+    const int blocks
+)
+{
+    static_assert(M <= RGEMV_WARPS);
+    __shared__ bool sh_last;
+    const int warp = threadIdx.x / 32;
+    const int row = block * RGEMV_WARPS + warp;
+    if (row < rows) routing_rows_ahead<M, COLS>(x, gate_t, scores, rows, M, row, (int) threadIdx.x % 32);
+
+    rtc_threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) sh_last = rtc_atomic_add_i32(counter, 1) == blocks - 1;
+    __syncthreads();
+    if (!sh_last) return;
+    rtc_threadfence();
+    if (threadIdx.x == 0) *counter = 0;
+    if (warp < M) routing_std_select(scores + warp * rows, topk_indices + warp * K, topk_weights + warp * K, num_experts, K);
+}
+
+#if KERNEL_KIND == 18
+
+extern "C" __global__ __launch_bounds__(RGEMV_WARPS * 32)
+void routing_std_fused_rtc
+(
+    const rtc_half* __restrict__ x,
+    const rtc_half* __restrict__ gate_t,
+    float* __restrict__ scores,
+    int* __restrict__ topk_indices,
+    float* __restrict__ topk_weights,
+    i32* __restrict__ counter,
+    const int rows,
+    const int num_experts,
+    const int K
+)
+{
+    routing_std_fused_block<K_M, K_COLS>(x, gate_t, scores, topk_indices, topk_weights, rows, num_experts, K, counter, (int) blockIdx.x, (int) gridDim.x);
+}
+
+#else
+
+// Blocks of the projections first, then the router's
+extern "C" __global__ __launch_bounds__(RGEMV_WARPS * 32)
+void moe_front_rdna_rtc
+(
+    exl3_group::Plan g,
+    const rtc_half* __restrict__ x,
+    const rtc_half* __restrict__ gate_t,
+    float* __restrict__ scores,
+    int* __restrict__ topk_indices,
+    float* __restrict__ topk_weights,
+    i32* __restrict__ counter,
+    const int rows,
+    const int num_experts,
+    const int K,
+    const int first
+)
+{
+    extern __shared__ __align__(16) unsigned char shared[];
+    if ((int) blockIdx.x < first) return exl3_group::run<5, K_M, false, false>(g, blockIdx.x, shared);
+    routing_std_fused_block<K_M, K_COLS>(x, gate_t, scores, topk_indices, topk_weights, rows, num_experts, K, counter, (int) blockIdx.x - first, (int) gridDim.x - first);
+}
+
+#endif
 #endif
