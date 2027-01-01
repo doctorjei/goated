@@ -197,7 +197,9 @@ int exl3_gemm_gr
 
     // RDNA3 (gfx11): split-K small-m matmul (rocm/quant/exl3_rdna3.cpp, hipRTC) ahead of the RDNA GEMVs
     // and cooperative GEMM, in and out of graph capture. EXL3_RDNA3_GEMM=0 or non-gfx11 falls through.
-    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+    // The multi-row GEMV below reads large matrices of 7 and 8 bits faster
+    const bool multirow_first = K >= 7 && size_m <= 8 && (int64_t) size_k * size_n >= 1 << 23;
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && !multirow_first &&
         exl3_rdna3_gemm(A_ptr, B_ptr, C_ptr, size_m, size_k, size_n, K, half_k, cb, c_fp32, suh_ptr, svh_ptr,
                         device, stream, graph))
     {
