@@ -683,7 +683,8 @@ Worker thread count, set per component via `config.infer_params.moe_cpu_threads`
 
 Default for `Config.infer_params.goat_cache_mb`: MiB of VRAM per device for the experts of Goat
 models. The experts in use stay there, the others in pinned host memory or the model file, and are
-copied when a token is routed to them. `0` keeps every expert in VRAM.
+copied when a token is routed to them. `0` keeps every expert in VRAM. With a
+limit, prompts run in FP16 instead of INT8 (`EXL3_INT8_PREFILL`), which needs less memory.
 
 ### `EXL3_GOAT_HOST_MB` (default: unset)
 

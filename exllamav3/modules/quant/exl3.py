@@ -184,6 +184,8 @@ class LinearEXL3:
     def _int8_prefill_eligible(self) -> bool:
         if int8_prefill_mode == 0 or not getattr(ext, "HAS_INT8_PREFILL", False):
             return False
+        if self.config is not None and self.config.infer_params.goat_cache_mb:
+            return False        # its buffers take the room of cached experts
         if not (self.mul1 and not self.mcg and self.K <= int8_prefill_max_k):
             return False
         if self.in_features % 128 != 0 or self.out_features % 128 != 0:
