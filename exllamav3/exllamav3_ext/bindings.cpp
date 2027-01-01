@@ -39,6 +39,7 @@
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
 #if defined(USE_ROCM)
+    #include "rocm/gdn_prefill.cuh"
     #include "rocm/weights_ahead.cuh"
 #endif
 
@@ -376,6 +377,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("weights_ahead_begin", &weights_ahead_begin, "weights_ahead_begin");
     m.def("weights_ahead_active", &weights_ahead_active, "weights_ahead_active");
     m.def("weights_ahead_drop", &weights_ahead_drop, "weights_ahead_drop");
+    m.attr("GDN_STEP_ROWS") = GDN_STEP_ROWS;
+    m.attr("GDN_STEP_KEPT") = GDN_STEP_KEPT;
+    m.def("gdn_prefill_supported", &gdn_prefill_supported, "gdn_prefill_supported");
+    m.def("gdn_prefill", &gdn_prefill, "gdn_prefill",
+          py::arg("qkv"), py::arg("a"), py::arg("b"), py::arg("z"), py::arg("consts"), py::arg("state_in"), py::arg("state_out"),
+          py::arg("out"), py::arg("num_k_heads"), py::arg("beta_scale"), py::arg("norm_eps"), py::arg("gate_act"));
 #endif
     m.def("gdn_ba_gemv", &gdn_ba_gemv, "gdn_ba_gemv");
     m.def("gdn_lowrank_gemv_f", [](const at::Tensor& x, const at::Tensor& w_t, at::Tensor& y)
@@ -405,7 +412,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
             py::arg("kind"), py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"),
             py::arg("v_head_dim"), py::arg("state_half"),
             py::arg("step_qkv_dim") = 0, py::arg("steps_per_token") = 1);
-    m.def("rewind_recurrent_layers", &rewind_recurrent_layers, "rewind_recurrent_layers");
+    m.def("rewind_recurrent_layers", &rewind_recurrent_layers, "rewind_recurrent_layers",
+          py::arg("layers"), py::arg("slot"), py::arg("last_history"), py::arg("num_tokens"), py::arg("spec_row"),
+          py::arg("bsz"), py::arg("seqlen"), py::arg("tstride"), py::arg("base_row"), py::arg("scratch_row"),
+          py::arg("scanned") = true);
     m.def("batched_scan_replay", &batched_scan_replay, py::arg("jobs"), py::arg("device_index"), py::arg("kind"),
           py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"), py::arg("v_head_dim"),
           py::arg("state_half") = false);

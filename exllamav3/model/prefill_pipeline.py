@@ -286,6 +286,8 @@ class PrefillPipeline:
         stashed = {"position": state.position, "checkpoint_size": state.checkpoint_size}
         steps = [None] * len(self.route)
         if state.target is not None:
+            if hasattr(state.target, "settle"):
+                state.target.settle()
             snapshot = copy.copy(state.target)
             side = snapshot.stash_header()
             stashed["target"] = side

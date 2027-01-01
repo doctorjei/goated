@@ -11,6 +11,7 @@
 #include "../quant/bits_k.cuh"
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+    #include "../rocm/gdn_prefill.cuh"
 #else
     #include "../quant/exl3_gemv_fp32.cuh"
 #endif

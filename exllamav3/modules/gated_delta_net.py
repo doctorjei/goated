@@ -33,6 +33,12 @@ _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
 # Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/norm scratch
 # on large chunks (e.g. 32k -> 8x4k); 0 disables
 _gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+# Gates, delta rule and output norm of a longer pass in one launch where the extension has the kernel (ext.gdn_prefill,
+# RDNA3); 0 forces the chunked rule
+_gdn_prefill_enable = os.environ.get("EXL3_GDN_PREFILL", "1") != "0"
+# Passes of a few rows of one sequence leave their effect on the recurrent state to later ones where the extension has the
+# kernel for that (GDNState.defer; RDNA3); 0 has every pass write the state
+_gdn_step_enable = os.environ.get("EXL3_GDN_STEP", "1") != "0"
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
 from ..cache.recurrent import (
@@ -134,6 +140,12 @@ class GDNState:
         # rewind replays are batch-indexed (set by advance_recurrent_states)
         self.spec_row = None
         self.spec_shape = None
+        # Tokens that deferred passes left to later ones (defer), None if there were none since the state was last
+        # settled. They are the first rows of half `step_half` of the slot's rows in GDNLayerState.step_rows, and the conv
+        # rings are `conv_ahead` rejected tokens ahead of them
+        self.pending = None
+        self.step_half = 0
+        self.conv_ahead = 0
         self.exported = exported
 
         if not exported:
@@ -168,6 +180,57 @@ class GDNState:
         return 2 * self.slot + 1 - self.parity
 
 
+    def defer(self, rows: int) -> tuple | None:
+        """Arguments of BC_GatedDeltaNetSplit.run_step for a pass of this sequence alone that leaves its tokens to later
+        passes, or None if it cannot be one; the state is settled then. Such a pass reads the state of the base row, computes
+        the tokens still pending on top of it and goes on with its own. Its inputs of the scan and those of the
+        pending ones stay in the layers' step rows, so nothing has to be undone or replayed when drafted tokens are rejected.
+        Every few passes, once enough are pending, one writes the state with all of them, and its own rows go to the other
+        half"""
+        layers = self._step_layers(rows)
+        if layers is None:
+            self.settle()
+            return None
+        size = ext.GDN_STEP_KEPT
+        kept = self.pending or 0
+        write = 2 * kept >= size
+        first = (2 * self.slot + self.step_half) * size
+        to = (2 * self.slot + 1 - self.step_half) * size if write else first + kept
+        ring = layers[0].conv_state.shape[-1] - layers[0].module.conv_kernel_size
+        return self.base_row(), 0 if self.pending is None else ring - self.conv_ahead, first, kept, to, write
+
+
+    def advance_deferred(self, rows: int, write: bool):
+        """Record a deferred pass"""
+        if write:
+            self.step_half = 1 - self.step_half
+            self.pending = rows
+        else:
+            self.pending = (self.pending or 0) + rows
+        self.conv_ahead = 0
+
+
+    def _step_layers(self, rows: int):
+        model = self.cache.model
+        if not _gdn_step_enable or model.loaded_tp or model.pipeline is not None or rows > getattr(ext, "GDN_STEP_ROWS", 0):
+            return None
+        layers = [l for l in self.cache.get_all_recurrent_layers().values() if isinstance(l, GDNLayerState)]
+        return layers if layers and all(l.step_rows is not None and l.module.can_step() for l in layers) else None
+
+
+    def settle(self):
+        """Bring the recurrent pools and the conv rings up to date with the tokens deferred passes left"""
+        if self.pending is None:
+            return
+        first = (2 * self.slot + self.step_half) * ext.GDN_STEP_KEPT
+        layers = [l.rewind_layer(first) for l in self.cache.get_all_recurrent_layers().values() if isinstance(l, GDNLayerState)]
+        n = self.pending + self.conv_ahead
+        ext.rewind_recurrent_layers(layers, self.slot, n - 1, self.conv_ahead, 0, 1, n, 1, self.base_row(), self.scratch_row(), False)
+        if self.pending:
+            self.parity = 1 - self.parity
+        self.pending = None
+
+
     def rewind(self, num_tokens: int):
         """Settle the state after the last forward pass, keeping its first (last_history + 1 -
         num_tokens) tokens. After a pass without history (no speculative tokens) this is a
@@ -178,6 +241,8 @@ class GDNState:
         if last_history > 0:
             assert num_tokens <= last_history, \
                 f"GDN rewind: {num_tokens} tokens exceeds the recorded history of {last_history}"
+            if self.pending is not None:
+                return self._drop_deferred(num_tokens)
             args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
                     self.base_row(), self.scratch_row())
             if not self.cache.model.loaded_tp:
@@ -203,11 +268,26 @@ class GDNState:
         last_history = self.last_history
         if last_history > 0:
             num_tokens = last_history + 1
+            if self.pending is not None:
+                return self._drop_deferred(num_tokens)
             args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
                     self.base_row(), self.scratch_row())
             assert not self.cache.model.loaded_tp, "GDN discard: tensor-parallel not supported"
             _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
             self.position -= num_tokens
+        self.last_history = 0
+        self.spec_row = None
+        self.spec_shape = None
+
+
+    def _drop_deferred(self, num_tokens: int):
+        # The last tokens of a deferred pass are forgotten; other kinds of layers took them already
+        for l in self.cache.get_all_recurrent_layers().values():
+            if not isinstance(l, GDNLayerState):
+                l.rewind(self.slot, self.last_history, num_tokens)
+        self.pending -= num_tokens
+        self.conv_ahead = num_tokens
+        self.position -= num_tokens
         self.last_history = 0
         self.spec_row = None
         self.spec_shape = None
@@ -223,6 +303,7 @@ class GDNState:
         # A speculative pass whose outcome was never settled has its committed state in the
         # base row still, but its position already includes the provisional tokens
         assert self.last_history == 0, "GDN stash: state has an unsettled speculative pass (rewind() first)"
+        self.settle()
         return {
             "position": self.position,
             "checkpoint_size": self.checkpoint_size
@@ -251,6 +332,7 @@ class GDNState:
 
     def unstash(self, stashed: dict):
         assert self.position == stashed["position"]
+        self.pending = None
         if not self.cache.model.loaded_tp:
             for k, l in self.cache.get_all_recurrent_layers().items():
                 if isinstance(l, GDNLayerState):
@@ -278,6 +360,7 @@ class GDNState:
 
     def reset(self):
         self.position = 0
+        self.pending = None
 
 
 class GDNLayerState:
@@ -287,7 +370,8 @@ class GDNLayerState:
     (see GDNState), and the staged scan inputs of the last speculative pass, which a rewind
     replays. The staging buffers are sized for max_batch_size passes of max_history + 1 tokens
     and allocated with the rest of the state, so a long speculative pass never allocates at
-    run time"""
+    run time. Deferred passes (GDNState.defer) have staging rows of their own, for a sequence's
+    tokens stay in them across passes of others"""
 
     def __init__(
         self,
@@ -329,7 +413,9 @@ class GDNLayerState:
         self.spec_g = torch.empty((rows, self.g_width), dtype = torch.float, device = "meta")
         # (bsz, tokens, token stride) of the pass the staging buffers currently hold
         self.spec_shape = None
-        self._rewind_layer = None
+        # Conv output, beta and g of deferred passes, 2 * GDN_STEP_KEPT rows per slot, if the layer may have such passes
+        self.step_rows = None
+        self._rewind_layer = {}
         self.device = None
         self.max_history = max_history
         self.max_batch_size = max_batch_size
@@ -351,7 +437,7 @@ class GDNLayerState:
 
 
     def _tensors(self):
-        return [self.conv_state, self.recurrent_state, self.spec_conv, self.spec_beta, self.spec_g]
+        return [self.conv_state, self.recurrent_state, self.spec_conv, self.spec_beta, self.spec_g, *(self.step_rows or ())]
 
 
     def storage_size(self):
@@ -367,7 +453,11 @@ class GDNLayerState:
         self.conv_state.zero_()
         self.recurrent_state.zero_()
         self.spec_shape = None
-        self._rewind_layer = None
+        if getattr(self.module, "may_step", lambda device: False)(device):
+            rows = 2 * ext.GDN_STEP_KEPT * self.max_batch_size
+            self.step_rows = tuple(torch.empty((rows, *t.shape[1:]), dtype = t.dtype, device = device)
+                                   for t in (self.spec_conv, self.spec_beta, self.spec_g))
+        self._rewind_layer = {}
         self.device = device
 
 
@@ -378,7 +468,8 @@ class GDNLayerState:
         self.spec_beta = torch.empty_like(self.spec_beta, device = "meta")
         self.spec_g = torch.empty_like(self.spec_g, device = "meta")
         self.spec_shape = None
-        self._rewind_layer = None
+        self.step_rows = None
+        self._rewind_layer = {}
         self.device = None
 
 
@@ -430,22 +521,25 @@ class GDNLayerState:
         )
 
 
-    def rewind_layer(self):
+    def rewind_layer(self, step_row: int | None = None):
         """Addresses and geometry of this layer's buffers for ext.rewind_recurrent_layers, which a rewind calls over
         every recurrent layer of the model: the torch accessors cost several us per layer, so they're read once per
-        allocation. Built on the first rewind, since Mamba2 allocates its skip scales after the state"""
-        if self._rewind_layer is None:
+        allocation. Built on the first rewind, since Mamba2 allocates its skip scales after the state. With step_row the
+        staged rows are those of deferred passes from that one on"""
+        record = self._rewind_layer.get(step_row)
+        if record is None:
             m = self.module
             D = getattr(m, "d_skip_f", None)
+            conv, beta, g = (self.spec_conv, self.spec_beta, self.spec_g) if step_row is None else (t[step_row:] for t in self.step_rows)
             # device may be a plain string ("cuda:0") in some TP contexts
-            self._rewind_layer = ext.RewindLayer(
+            record = self._rewind_layer[step_row] = ext.RewindLayer(
                 device_index = torch.device(self.device).index,
                 conv = self.conv_state.data_ptr(),
                 conv_cols = self.conv_state.shape[-1],
                 conv_k = m.conv_kernel_size,
-                qkv = self.spec_conv.data_ptr(),
-                g = self.spec_g.data_ptr(),
-                beta = self.spec_beta.data_ptr(),
+                qkv = conv.data_ptr(),
+                g = g.data_ptr(),
+                beta = beta.data_ptr(),
                 qkv_dim = m.fdim_qkv,
                 g_dim = self.g_width,
                 state = self.recurrent_state.data_ptr(),
@@ -459,7 +553,7 @@ class GDNLayerState:
                 step_qkv_dim = self.step_qkv_dim,
                 steps_per_token = self.num_householder,
             )
-        return self._rewind_layer
+        return record
 
 
     def stash(self, slot, position: int = 0, parity: int = 0):
@@ -831,6 +925,7 @@ class GatedDeltaNet(Module):
         self.dt_bias = None
         self.dt_bias_bc = None
         self.dt_bias_bc_filled = False
+        self.prefill_consts = None      # fp32 operands of ext.gdn_prefill: dt_bias, a_log, weight of the output norm
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -875,6 +970,8 @@ class GatedDeltaNet(Module):
         self._lora_epoch = -1
         self._lora_bc = True
         self._lora_qkvz = False
+        self._lora_any = False
+        self._can_step = None
         self.bsz1_pa_args = []
         self.ba_weight_t = None
         self.ba_bias = None
@@ -1224,6 +1321,7 @@ class GatedDeltaNet(Module):
             self.bc = None
             self.bc_split = False
             self.bsz1_pa_args = []
+        self._can_step = None
         self.ba_weight_t = None
         self.ba_bias = None
         self.ba_weight_filled = False
@@ -1233,6 +1331,7 @@ class GatedDeltaNet(Module):
         self.dt_bias = None
         self.dt_bias_bc = None
         self.dt_bias_bc_filled = False
+        self.prefill_consts = None
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -1435,6 +1534,7 @@ class GatedDeltaNet(Module):
         # qkv/z bundle carries no adapter
         self._lora_epoch = lora_epoch.value
         self._lora_qkvz = has_runtime_lora(self.qkv_proj, self.q_proj, self.k_proj, self.v_proj, self.z_proj)
+        self._lora_any = self._lora_qkvz or has_runtime_lora(self.b_proj, self.a_proj, self.o_proj)
         self._lora_bc = (
             lora_graphed(self.qkv_proj, self.q_proj, self.k_proj, self.v_proj,
                          self.z_proj, self.b_proj, self.a_proj, self.o_proj)
@@ -1460,6 +1560,15 @@ class GatedDeltaNet(Module):
 
         if self._lora_epoch != lora_epoch.value:
             self._lora_refresh()
+
+        # A pass that leaves its tokens to later ones (GDNState.defer)
+        step = params.get("recurrent_step")
+        if step is not None:
+            rsl = params["recurrent_states"][0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance", 0)))
+            y = torch.empty_like(x, dtype = self.out_dtype or torch.half)
+            self.bc.run_step(x, y, rsl.conv_state, rsl.recurrent_state, *rsl.step_rows,
+                             get_for_device(params, "recurrent_slots", self.device), *step)
+            return to2(y, out_dtype, self.out_dtype)
 
         bsz, seqlen, _ = x.shape
         save_history = params.get("recurrent_history", False)
@@ -1618,6 +1727,78 @@ class GatedDeltaNet(Module):
         return to2(x, out_dtype, self.out_dtype)
 
 
+    def _fused_supported(self, device) -> bool:
+        """Whether ext.gdn_prefill and its kernel for deferred passes take the layer's form on the device"""
+        device = torch.device(device)
+        return (
+            hasattr(ext, "gdn_prefill") and device.type == "cuda" and
+            self.qkv_proj is not None and self.z_proj is not None and not self.kda and self.num_householder == 1 and
+            ext.gdn_prefill_supported(device.index or 0, self.k_head_dim, self.v_head_dim)
+        )
+
+
+    def _make_prefill_consts(self):
+        if self.prefill_consts is None:
+            self.prefill_consts = torch.cat((
+                self.dt_bias.float().flatten(), self.a_log.float().flatten(),
+                self.norm.weight.float().flatten() + self.norm.constant_bias,
+            ))
+        return self.prefill_consts
+
+
+    def may_step(self, device) -> bool:
+        """Whether the layer may have deferred passes on the device (GDNState.defer)"""
+        return _gdn_step_enable and self._fused_supported(device)
+
+
+    def can_step(self) -> bool:
+        """Whether forward takes a deferred pass now. Not before the first other pass, which completes the weights"""
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
+        if self._can_step is None:
+            if not self.ba_weight_filled or not self.bc_split:
+                return False
+            shape = (ext.GDN_STEP_ROWS, self.num_v_heads * self.v_head_dim)
+            z = g_tensor_cache.get(self.device, shape, torch.half, "s_step_z")
+            out = g_tensor_cache.get(self.device, shape, torch.half, "s_step_out")
+            self._can_step = self.may_step(self.device) and self.bc.set_step(self._make_prefill_consts(), z, out)
+        return self._can_step and not self._lora_any
+
+
+    def _forward_fused(self, x: torch.Tensor, params: dict, conv_state, recurrent_state, recurrent_slots) -> torch.Tensor:
+        """A pass without history whose gates, delta rule and output norm run in one launch per sequence"""
+        bsz, seqlen, _ = x.shape
+        z = self.z_proj.forward(x, params, out_dtype = torch.half)
+        a = self.a_proj.forward(x, params)
+        b = self.b_proj.forward(x, params)
+        qkv = causal_conv1d_update(
+            mixed_qkv = self.qkv_proj.forward(x, params, out_dtype = _proj_dtype),
+            conv_state = conv_state,
+            recurrent_slots = recurrent_slots,
+            conv1d_weight = self.conv1d_weight_flat,
+            conv1d_bias = self.conv1d_bias,
+            params = params,
+            token_major = True,
+        )
+        self._make_prefill_consts()
+        if recurrent_state is None:
+            shape = (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim)
+            recurrent_state = torch.zeros(shape, dtype = torch.float, device = self.device)
+            rows = None
+        else:
+            rows = get_for_device(params, "recurrent_slots_scan", "cpu", None)
+        rows = range(bsz) if rows is None else rows.tolist()
+        y = torch.empty((bsz, seqlen, self.num_v_heads * self.v_head_dim), dtype = torch.half, device = self.device)
+        for i, row in enumerate(rows):
+            state = recurrent_state[row, 0]
+            ext.gdn_prefill(
+                qkv[i], a[i], b[i], z[i], self.prefill_consts, state, state, y[i],
+                self.num_k_heads, self.beta_scale, self.norm.rms_norm_eps, 1 if self.norm.gate_activation == "sigmoid" else 0,
+            )
+        del qkv, z, a, b
+        return self.o_proj.forward(y, params)
+
+
     def _forward_chunk(
         self,
         x: torch.Tensor,
@@ -1634,6 +1815,11 @@ class GatedDeltaNet(Module):
         stage,
     ) -> torch.Tensor:
         bsz, seqlen, _ = x.shape
+        if (
+            _gdn_prefill_enable and seqlen > 32 and not save_history and not scan_history
+            and not self.norm.gate_first and self.norm.groups == 1 and self._fused_supported(self.device)
+        ):
+            return self._forward_fused(x, params, conv_state, recurrent_state, recurrent_slots)
         conv_token_major = False
 
         # Torch path. A speculative pass writes its scan inputs (conv output, beta, g) into the

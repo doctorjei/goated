@@ -170,6 +170,31 @@ struct BC_GatedDeltaNetSplit
     at::Tensor g_a_weight_t;      // (Hv, hidden) half
     at::Tensor g_b_weight_t;      // (Nv*Hv, Hv) half
 
+    // Passes whose tokens the next one brings into the recurrent state (GDNState.defer), on RDNA3: the projections with the
+    // convolution, everything between them and o_proj (rtc_kernels/gdn_prefill_rdna.cuh), and o_proj take one launch each
+    at::Tensor step_consts;       // dt_bias, a_log, weight of the output norm; float
+    at::Tensor step_z;            // (rows, Nv*Hv) half
+    at::Tensor step_out;          // (rows, Nv*Hv) half
+    // Hands over the statics of run_step. False if the layer cannot have such passes
+    bool set_step(at::Tensor consts, at::Tensor z, at::Tensor out);
+    void run_step
+    (
+        const at::Tensor& x,
+        at::Tensor& y,
+        const at::Tensor& conv_state,
+        const at::Tensor& recurrent_state,
+        const at::Tensor& staged_conv,
+        const at::Tensor& staged_beta,
+        const at::Tensor& staged_g,
+        const at::Tensor& slots,
+        int state_row,
+        int conv_from,
+        int kept_from,
+        int kept,
+        int staged_from,
+        bool write
+    );
+
     struct Slot
     {
         bool configured = false;

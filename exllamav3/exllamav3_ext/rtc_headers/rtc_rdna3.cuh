@@ -20,6 +20,9 @@ typedef u32 uint2_v __attribute__((ext_vector_type(2)));
 // 16 bytes on their way through registers. uint4 is a struct: the compiler leaves one in memory that is only copied
 typedef u32 uint4_v __attribute__((ext_vector_type(4)));
 
+typedef _Float16 half16_t __attribute__((ext_vector_type(16)));
+typedef float float8_t __attribute__((ext_vector_type(8)));
+
 // Takes a copy: __builtin_bit_cast of an element of a vector reads element 0, whichever it is given
 RTC_INLINE half2_v as_half2(u32 v) { return __builtin_bit_cast(half2_v, v); }
 
@@ -51,3 +54,37 @@ RTC_INLINE float wave_sum(float v)
     v += rtc_dpp<RTC_DPP_QUAD_XOR1>(v);
     return v;
 }
+
+// Over the lanes that differ in the bits O .. END / 2 of their number
+template <int O, int END>
+RTC_INLINE float xor_sum(float v)
+{
+    if constexpr (O < END) return xor_sum<O * 2, END>(v + rtc_shfl_xor(v, O));
+    else return v;
+}
+
+template <int O, int END>
+RTC_INLINE float xor_max(float v)
+{
+    if constexpr (O < END) return xor_max<O * 2, END>(rtc_fmaxf(v, rtc_shfl_xor(v, O)));
+    else return v;
+}
+
+// Operands of the matrix cores
+RTC_INLINE half16_t fragment(uint4_v a, uint4_v b)
+{
+    const uint4_v v[2] = { a, b };
+    return __builtin_bit_cast(half16_t, v);
+}
+
+RTC_INLINE half16_t lds_fragment(const rtc_half* p) { return fragment(((const uint4_v*) p)[0], ((const uint4_v*) p)[1]); }
+
+// Product of 16x16x16: element i of lane l is row 2 * i + l / 16 of x, which has a row to a lane, times the lane's own y
+RTC_INLINE float8_t wmma(half16_t x, half16_t y, float8_t sum)
+{
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, sum);
+}
+
+// Four values with an index that is not a constant, by selects: an array would end up in memory
+typedef int int4_v __attribute__((ext_vector_type(4)));
+RTC_INLINE int pick(int4_v a, int i) { return i == 0 ? a.x : i == 1 ? a.y : i == 2 ? a.z : a.w; }

@@ -144,6 +144,16 @@ Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL
 the decode step of a linear-attention layer runs as one graph-captured C++ call. Set to `0` to
 force the torch path, for A/B testing.
 
+### `EXL3_GDN_PREFILL` (ROCm RDNA3; default: `1`)
+
+Prefill passes of more than 32 tokens run the gates, the delta rule and the output norm of a
+gated-delta-net layer in one launch (`gdn_prefill`). Set to `0` for the chunked scan.
+
+### `EXL3_GDN_STEP` (ROCm RDNA3; default: `1`)
+
+Decode passes of a few rows of one sequence leave their update of the recurrent state to a later
+pass, which applies several at once. Set to `0` to have every pass write the state.
+
 ### `EXL3_GDN_SUB_CHUNK` (default: `2048`)
 
 Prefill of a gated-delta-net / KDA layer runs the fla chunked scan over consecutive sub-ranges
