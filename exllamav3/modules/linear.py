@@ -966,6 +966,14 @@ class Linear(Module):
         return x
 
 
+    def screens(self) -> bool:
+        """Whether inner.launch_largest finds the largest output of this layer"""
+        return (
+            self.quant_type == "gguf" and self.pre_scale == 1.0 and self.post_scale == 1.0 and self.softcap == 0.0
+            and not self.lora_a_tensors and self.inner.screen() is not None
+        )
+
+
     def lora_sync(self) -> bool:
         """
         Hand the currently attached runtime LoRA(s) to the C++ ``BC_LinearEXL3`` / ``BC_LinearFP16``

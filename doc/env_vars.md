@@ -603,6 +603,12 @@ and synchronize after each probe and measurement launch, naming it first, so a l
 completes is identified instead of hanging silently. Autotune-only; it does not affect tuned
 launches.
 
+### `EXL3_HEAD_SCREEN` (default: `1`)
+
+Greedy sampling and DFlash2 drafting over a Q6_K output layer find the largest logits with a small
+sketch of the weights and compute only those in full. The sketch takes 0.31 of the layer's size and
+is made at first use. Set to `0` to compute all logits.
+
 ### `EXL3_WEIGHTS_AHEAD` (ROCm; default: unset)
 
 Reads the weights of the coming decode kernels into the last-level cache of an RDNA3 GPU while the
