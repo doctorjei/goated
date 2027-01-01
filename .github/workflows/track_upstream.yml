@@ -1,0 +1,22 @@
+name: Track upstream
+
+# Keeps the branch "upstream" at master of turboderp-org/exllamav3. Only ever moves it forward
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  track:
+    if: github.repository == 'doctorjei/goated'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Push master of upstream
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --bare --single-branch --branch master https://github.com/turboderp-org/exllamav3 up
+          git -C up push "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}" master:upstream
