@@ -168,6 +168,7 @@ struct BC_Attention
     int qsa_head_dim = 0;
     int qsa_topk = 0;            // blocks selected per query (token_budget / compress_ratio)
     int qsa_cr = 0;              // compress ratio P (tokens per block)
+    float qsa_rows_scale = 0.0f; // of the scores, where qsa_attend_rows takes the sparse attention of a few tokens
     at::Tensor qsa_raw_plane;    // flat (pages * page_size, D_i) fp16
     at::Tensor qsa_pool_plane;   // flat (pages * page_size / P, D_i) fp16
 
@@ -374,6 +375,8 @@ struct BC_Attention
         at::Tensor raw_plane,
         at::Tensor pool_plane
     );
+
+    void set_qsa_rows(float scale);
 
     void set_dsa
     (

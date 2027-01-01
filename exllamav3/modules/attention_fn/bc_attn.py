@@ -402,6 +402,12 @@ class BCAttn:
                     raw_plane = qsa_raw_plane,
                     pool_plane = qsa_pool_plane,
                 )
+                # On RDNA3 the sparse attention of a few tokens is one launch
+                if hot is None and not self.quant and hasattr(ext, "qsa_attend_rows") and ext.qsa_prefill_supported(
+                    self.device.index, self.num_q_heads, self.num_kv_heads, self.head_dim, idx.n_heads, idx.head_dim,
+                    idx.block_topk, idx.compress_ratio, PAGE_SIZE,
+                ):
+                    self.bc.set_qsa_rows(float(self.sm_scale))
         # Sysmem-offloaded QSA layer with a VRAM hot block cache: attention kernels read hot.hot
         # through a block -> slot table rebuilt in-graph each step; appends and plane updates keep
         # writing to the authoritative host planes

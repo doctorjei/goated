@@ -1479,9 +1479,16 @@ class Attention(Module):
             _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
             _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
 
+        gated = False
         if qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
-            o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
+            o = None
+            if hasattr(self.qsa_indexer, "prefill_attend"):
+                gate = g if self.full_gate or self.interleaved_gate else None
+                o = self.qsa_indexer.prefill_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu, gate)
+                gated = o is not None and gate is not None
+            if o is None:
+                o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
         elif (
             qsa_layer is not None and getattr(qsa_layer, "sysmem", False) and
             seqlen > 1 and not hasattr(qsa_layer, "qk")
@@ -1545,7 +1552,7 @@ class Attention(Module):
             if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
             else: ext.mul_sigmoid_broadcast_(o, g)
         o = o.reshape((bsz, seqlen, self.num_q_heads * self.head_dim))
-        if self.full_gate or self.interleaved_gate: ext.mul_sigmoid_(o, g)
+        if (self.full_gate or self.interleaved_gate) and not gated: ext.mul_sigmoid_(o, g)
 
         o = self.project_o(o, bsz, seqlen, params)
         return o

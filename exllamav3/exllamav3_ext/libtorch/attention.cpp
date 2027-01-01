@@ -20,6 +20,7 @@
 #include "../gdn.cuh"
 #include "../routing.cuh"
 #if defined(USE_ROCM)
+    #include "../rocm/qsa_prefill.cuh"
     #include "../rocm/weights_ahead.cuh"
 #endif
 
@@ -233,6 +234,12 @@ void BC_Attention::set_qsa
     qsa_cr = _compress_ratio;
     qsa_raw_plane = std::move(_raw_plane);
     qsa_pool_plane = std::move(_pool_plane);
+}
+
+void BC_Attention::set_qsa_rows(float scale)
+{
+    TORCH_CHECK(qsa && !qsa_dsa && !quant_cache && !hot, "BC_Attention: set_qsa_rows needs a QSA indexer and an fp16 cache in VRAM");
+    qsa_rows_scale = scale;
 }
 
 void BC_Attention::set_dsa
@@ -1447,7 +1454,18 @@ void BC_Attention::run_gr
         else
             dsa_topk_gr(qsa_scores_view, s.qsa_pool_idx, qsa_topk, graph, {}, 0,
                         graph ? s.qsa_scores_cap : 0, dyn_scores);
-        if (s.k_qsa_expand)
+        bool attended = false;
+#if defined(USE_ROCM)
+        // A few tokens of one sequence: straight from the chosen blocks to the gated output in one launch
+        if (qsa_rows_scale > 0.0f && !graph && !multirow && R <= QSA_ATTEND_MAX_ROWS && gate_mode != 1)
+        {
+            const c10::optional<at::Tensor> gate = gate_mode >= 2 ? c10::optional<at::Tensor>(s.g2) : c10::nullopt;
+            qsa_attend_rows(s.q.view({R, num_q_heads, head_dim}), cache_k, cache_v, s.qsa_pool_idx, block_table.select(0, 0),
+                            position, qsa_rows_scale, gate, s.o.view({R, num_q_heads, head_dim}));
+            attended = true;
+        }
+#endif
+        if (s.k_qsa_expand && !attended)
         {
             std::vector<void*> args =
             {
@@ -1465,6 +1483,7 @@ void BC_Attention::run_gr
         }
         if (hot)
             hot_stages(s, cache_seqlens, block_table, (void*) s.qsa_pool_idx.data_ptr(), stream, graph);
+        if (!attended)
         {
             // Single-job passes num_pages_per_seq 0 (all rows read block-table row 0); batched
             // passes the live block-table stride so row r selects job (r / SEQ)'s block-table row
@@ -1499,6 +1518,7 @@ void BC_Attention::run_gr
                 graph->record_param(s.k_qsa_split->handle(), GP_end, 0);
             }
         }
+        if (!attended)
         {
             std::vector<void*> args =
             {
