@@ -4,6 +4,7 @@
 #include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include "attention.h"
+#include "exl3_group.h"
 #include "../util.h"
 #include "../cuda_drv.h"
 #include "../util.cuh"
@@ -874,7 +875,27 @@ void BC_Attention::run_gr
     at::Tensor xh_q = xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs});
     bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
     bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
-    if (use_qkv)
+    bool grouped = false;
+#if defined(USE_ROCM)
+    // A few rows: the whole projections in one launch, which also parts queries and gate
+    if (use_qkv && !graph && !active_lora && !split_in && !qkv_has_rel && !qkv_has_qsa && q_proj && k_proj && v_proj &&
+        (gate_mode == 0 || gate_mode == 3))
+    {
+        at::Tensor k_out = s.kv.view({2, R, num_kv_heads * head_dim}).select(0, 0);
+        at::Tensor v_out = s.kv.view({2, R, num_kv_heads * head_dim}).select(0, 1);
+        Exl3Group p;
+        if (gate_mode == 3) p.add(*q_proj, s.q2, &s.g2, head_dim);
+        else p.add(*q_proj, s.q2);
+        p.add(*k_proj, k_out);
+        p.add(*v_proj, v_out);
+        grouped = p.launch(x2);
+    }
+#endif
+    if (grouped)
+    {
+        // Queries, gate, keys and values are in place
+    }
+    else if (use_qkv)
     {
         // Q, K, V (and a quantized full gate) as one sliced mgemm; the K/V section below is
         // skipped. The carrier only supplies the dtype and slice width. Stacked inputs: the three

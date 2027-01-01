@@ -9,7 +9,7 @@ from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import QKV_SLICE
+from ..util.backend import QKV_SLICE, gfx_arch
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 import os
@@ -729,6 +729,13 @@ class Attention(Module):
             not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
         )
 
+    def few_rows_alone(self) -> bool:
+        """Whether a projection of up to 8 rows has a faster kernel of its own (rocm/quant/exl3_group_rdna.cpp), which BC_Attention
+        uses as well"""
+        q = self.q_proj
+        return q.quant_type == "exl3" and q.inner.mul1 and q.inner.K in (4, 5) and gfx_arch(self.device).startswith("gfx11")
+
+
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         if isinstance(x, tuple):
             # Separate query, key and value inputs: plain projections, the bundles share one input
@@ -744,18 +751,19 @@ class Attention(Module):
         x_in = (x, x)
 
         use_lora = params.get("use_lora", True)
+        bundled = bsz * q_len <= 32 and not (bsz * q_len <= 8 and self.few_rows_alone())
 
         # The fused mgemm paths bypass Linear.forward, which applies a runtime LoRA.
         # The sliced Q/K/V(/G) bundle carries no LoRA epilogue, so while an adapter is
         # active decode falls through to the pairwise bundles below, which add the delta
         # onto their output directly.
         if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
+            self.multi_qkv is not None and bundled and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
-        if self.multi_qg is None or bsz * q_len > 32:
+        if self.multi_qg is None or not bundled:
             q = self.q_proj.forward(x, params)
             if self.interleaved_gate:
                 if self.head_dim % 8 == 0 and q.dtype == torch.half:
@@ -809,7 +817,7 @@ class Attention(Module):
                 self.q_proj.apply_lora(xf, q.view(bsz * q_len, -1))
                 self.g_proj.apply_lora(xf, g.view(bsz * q_len, -1))
 
-        if self.multi_kv is None or bsz * q_len > 32:
+        if self.multi_kv is None or not bundled:
             k = self.k_proj.forward(x, params)
             v = self.v_proj.forward(x, params) if not self.use_k_as_v else k
 

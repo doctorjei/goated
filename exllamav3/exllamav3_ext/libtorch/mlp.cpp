@@ -1,5 +1,6 @@
 #include <Python.h>
 #include "mlp.h"
+#include "exl3_group.h"
 #include "../gpu_guard.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -29,6 +30,23 @@ void BC_GatedMLP::run_bszN_gr
     at::Tensor gu_n      = slot_pair_view(gu, num_tokens);
     at::Tensor a_n       = a.slice(1, 0, num_tokens);
     at::Tensor down_xh_n = down_xh.slice(1, 0, num_tokens);
+
+#if defined(USE_ROCM)
+    // A few rows: gate and up in one launch, down in another, which applies the activation to its input
+    if (!graph && !active_lora && act_silu && act_limit == 0.0f && gate && up && num_tokens <= EXL3_GROUP_MAX_ROWS)
+    {
+        const at::Tensor gate_out = gu_n.select(0, 0), up_out = gu_n.select(0, 1);
+        Exl3Group first, second;
+        first.add(*gate, gate_out);
+        first.add(*up, up_out);
+        second.add(*down, d);
+        if (gu_n.dtype() == at::kFloat && second.fits_rows(num_tokens, (int) up_out.size(-1), x.device().index()) && first.launch(x))
+        {
+            TORCH_CHECK(second.launch(up_out, &gate_out), "BC_GatedMLP: a launch that fits failed");
+            return;
+        }
+    }
+#endif
 
     if (gu_ptrs_trellis)
     {

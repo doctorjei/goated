@@ -21,6 +21,7 @@
     #include "../rocm/quant/exl3_rdna3.cuh"
     #include "../rocm/quant/exl3_mgemv_rdna.cuh"
     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+    #include "../rocm/quant/exl3_group_rdna.cuh"
 #endif
 #include <cstdio>
 #include <cstdlib>
@@ -187,6 +188,13 @@ int exl3_gemm_gr
     }
 
 #if defined(USE_ROCM)
+    // Few rows of a 4- or 5-bit matrix outside a graph: one launch (rocm/quant/exl3_group_rdna.cpp)
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && !graph && !half_k && size_m <= EXL3_GROUP_MAX_ROWS && exl3_rdna3_enabled(device))
+    {
+        const Exl3GroupMatrix w = {B_ptr, suh_ptr, svh_ptr, C_ptr, size_n, size_n, c_fp32};
+        if (exl3_group_launch(A_ptr, nullptr, size_m, size_k, &w, 1, K, cb, nullptr, device, stream)) return 94;
+    }
+
     // RDNA3 (gfx11): split-K small-m matmul (rocm/quant/exl3_rdna3.cpp, hipRTC) ahead of the RDNA GEMVs
     // and cooperative GEMM, in and out of graph capture. EXL3_RDNA3_GEMM=0 or non-gfx11 falls through.
     if (force_shape_idx <= 0 && force_num_sms <= 0 &&

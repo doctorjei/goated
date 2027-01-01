@@ -13,7 +13,7 @@ from ..constants import MAX_MLP_INTERMEDIATE
 from ..model.model_tp_alloc import TPAllocation
 from .multilinear import MultiLinear
 from .quant.exl3 import LinearEXL3
-from ..util.backend import DECODE_MAX_BSZ
+from ..util.backend import DECODE_MAX_BSZ, ROCM
 from ..util.tensor import g_tensor_cache
 
 _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
@@ -932,9 +932,11 @@ class GatedMLP(Module):
             )
             if mgu is not None or can_separate:
                 out_f = mgu.out_features if mgu is not None else g0.out_features
+                # RDNA3 takes a few rows through the MLP in two launches, with fp32 between them (libtorch/mlp.cpp)
+                gu_dtype = torch.float if ROCM else self.interm_dtype
                 self.bsz1_pa_args = [
                     (device, (2, MAX_BSZN, self.hidden_size), torch.half, "gu"),
-                    (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
+                    (device, (2, MAX_BSZN, out_f), gu_dtype, "a1"),
                     (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
                     (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
                 ]
