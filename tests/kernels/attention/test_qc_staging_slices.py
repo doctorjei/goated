@@ -3,7 +3,7 @@ Bounded KV-sliced staging of the quantized-cache prefill (triton_paged._qc_stagi
 than the fixed fp16 scratch is dequantized and attended one block-table slice at a time into the same buffer,
 with the running softmax state merged across slices, so the result must match the single-launch path over the
 same inputs. The small-bound and large-bound runs use the same fp16 kernel (EXL3_SDPA_PREFILL is forced off,
-which pins the two-pass query-length threshold at 256 on every device, so both sides stage deterministically),
+which pins the two-pass query-length threshold at 256 or less on every device, so both sides stage deterministically),
 isolating the slicing arithmetic from the sm_75 SDPA path. The second test turns that path back on: at head_dim
 256 it is fa75, whose unnormalized (o, m, l) partials let the same slices merge through the combine, so both
 sides must still agree.
@@ -77,6 +77,7 @@ CASES = [
     (3, 2324, 300, 128),
     (1, 2324, 300, 256),
     (1, 1800, 300, 512),
+    (1, 1800, 100, 512),
 ]
 
 

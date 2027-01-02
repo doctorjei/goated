@@ -192,11 +192,11 @@ def fa75_prefill(device) -> bool:
 
 def qc_prefill_two_pass_min_q(device) -> int:
     """Query length from which quantized-cache prefill stages the window as fp16 (triton_paged.py):
-    EXL3_QC_PF_TWO_PASS_MIN_Q, else 9 where the window path takes every prefill chunk, else 256"""
+    EXL3_QC_PF_TWO_PASS_MIN_Q, else 9 on RDNA3 and where the window path takes every prefill chunk, else 256"""
     env = os.environ.get("EXL3_QC_PF_TWO_PASS_MIN_Q")
     if env is not None:
         return int(env)
-    return 9 if sdpa_prefill(device) else 256
+    return 9 if sdpa_prefill(device) or gfx_arch(device).startswith("gfx11") else 256
 
 
 # DSA decode (bc_dsa.py, bc_mla.py, dsa_triton.py): the MQA split kernel (dsa_mqa.py) where the shape allows

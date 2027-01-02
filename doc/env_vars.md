@@ -236,7 +236,7 @@ affects quantized caches.
   allocated, and nothing extra is reserved during autosplit loading. Prefill pays for the
   in-kernel expansion (roughly 5–25% on the attention kernel depending on bitrate and GPU),
   which every kv tile repeats once per query block and sibling query head.
-- `1` - prefill staging (default): prefill chunks of 256+ tokens dequantize the referenced
+- `1` - prefill staging (default): prefill chunks of 256+ tokens (9+ on RDNA3) dequantize the referenced
   cache window once into a shared fp16 scratch and run the fp16 kernel over it, putting
   quantized-cache prefill within ~1–3% of fp16. Decode stays on the direct path. The scratch is
   a per-call transient of one fixed size, `EXL3_QC_STAGING_PAGES` pages per sequence (default
@@ -258,7 +258,7 @@ num_kv_heads * head_dim` fp16 elements — and a window wider than that is stage
 slice at a time into the same buffer, merging the per-slice softmax state in a shared fp32
 accumulator. `0` is invalid: the window clamps to one page.
 
-### `EXL3_QC_PF_TWO_PASS_MIN_Q` (default: `256`, `9` on Turing)
+### `EXL3_QC_PF_TWO_PASS_MIN_Q` (default: `256`, `9` on Turing and RDNA3)
 
 Query-length threshold for the prefill staging pass at `EXL3_QC_STAGING=1`. Chunks shorter than
 this keep the direct path, which reads less global memory (relevant for short trailing chunks
